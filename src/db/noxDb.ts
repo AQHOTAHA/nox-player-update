@@ -336,3 +336,99 @@ export async function clearPlaybackHistoryTimestamps(): Promise<void> {
     // Ignore storage clear errors on unload
   }
 }
+
+export interface NoxStorageSummary {
+  trackCount: number;
+  audioBlobCount: number;
+  audioBytes: number;
+  backupCount: number;
+  backupBytes: number;
+  playlistCount: number;
+  masterHistoryCount: number;
+  browserUsageBytes: number | null;
+  browserQuotaBytes: number | null;
+}
+
+export async function getNoxStorageSummary(): Promise<NoxStorageSummary> {
+  const empty: NoxStorageSummary = {
+    trackCount: 0,
+    audioBlobCount: 0,
+    audioBytes: 0,
+    backupCount: 0,
+    backupBytes: 0,
+    playlistCount: 0,
+    masterHistoryCount: 0,
+    browserUsageBytes: null,
+    browserQuotaBytes: null,
+  };
+
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(
+        [
+          STORE_TRACKS,
+          STORE_AUDIO_BLOBS,
+          STORE_TRACK_BACKUPS,
+          STORE_BACKUP_BLOBS,
+          STORE_PLAYLISTS,
+          STORE_MASTER_HISTORY,
+        ],
+        'readonly'
+      );
+
+      const tracksReq = tx.objectStore(STORE_TRACKS).count();
+      const playlistsReq = tx.objectStore(STORE_PLAYLISTS).count();
+      const backupsReq = tx.objectStore(STORE_TRACK_BACKUPS).count();
+      const historyReq = tx.objectStore(STORE_MASTER_HISTORY).count();
+      const audioBlobsReq = tx.objectStore(STORE_AUDIO_BLOBS).getAll();
+      const backupBlobsReq = tx.objectStore(STORE_BACKUP_BLOBS).getAll();
+
+      tracksReq.onsuccess = () => {
+        empty.trackCount = tracksReq.result || 0;
+      };
+      playlistsReq.onsuccess = () => {
+        empty.playlistCount = playlistsReq.result || 0;
+      };
+      backupsReq.onsuccess = () => {
+        empty.backupCount = backupsReq.result || 0;
+      };
+      historyReq.onsuccess = () => {
+        empty.masterHistoryCount = historyReq.result || 0;
+      };
+      audioBlobsReq.onsuccess = () => {
+        const list = (audioBlobsReq.result as unknown[]) || [];
+        empty.audioBlobCount = list.length;
+        empty.audioBytes = list.reduce<number>(
+          (sum, buf) => sum + (buf instanceof ArrayBuffer ? buf.byteLength : 0),
+          0
+        );
+      };
+      backupBlobsReq.onsuccess = () => {
+        const list = (backupBlobsReq.result as unknown[]) || [];
+        empty.backupBytes = list.reduce<number>(
+          (sum, buf) => sum + (buf instanceof ArrayBuffer ? buf.byteLength : 0),
+          0
+        );
+      };
+
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore IDB read failure in restricted environments
+  }
+
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+      const est = await navigator.storage.estimate();
+      if (typeof est.usage === 'number') empty.browserUsageBytes = est.usage;
+      if (typeof est.quota === 'number') empty.browserQuotaBytes = est.quota;
+    }
+  } catch {
+    // Ignore storage estimate failure
+  }
+
+  return empty;
+}
+

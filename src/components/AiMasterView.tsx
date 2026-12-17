@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeftRight,
@@ -23,7 +23,9 @@ import {
   renderMasteredTrackResult,
 } from '../audio/wavExport';
 import { saveAudioToUserChosenDiskFile, supportsFileSystemPicker } from '../core/desktopBridge';
+import { sampleMasteringResponseCurve } from '../core/dspMath';
 import { generateLocalMasteringBlueprint } from '../core/localMastering';
+import { hexToRgbTuple } from '../data/themes';
 import {
   AiMasterBlueprint,
   AiMasterHistoryEntry,
@@ -80,6 +82,7 @@ export function AiMasterView({
   const [alsoDownloadWav, setAlsoDownloadWav] = useState(false);
   const [replaceDiskPending, setReplaceDiskPending] = useState(false);
   const [restoring, setRestoring] = useState(false);
+  const masterCurveCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const { aiMaster } = settings;
   const blueprint = aiMaster.lastBlueprint;
@@ -90,6 +93,77 @@ export function AiMasterView({
     settings.theme.customTokens.bloodDripsEnabled &&
     !settings.performance.lowResourceMode &&
     settings.theme.customTokens.animationIntensity >= 0.08;
+
+  const isMasterActive = aiMaster.enabled && !aiMaster.abBypass;
+
+  // Draw live 32-bit mastering frequency transfer curve (EQ + 13.5 kHz Air Shelf)
+  useEffect(() => {
+    const canvas = masterCurveCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const accentRgb = hexToRgbTuple(settings.theme.customTokens.primaryAccent || '#9E0B14');
+    const secRgb = hexToRgbTuple(settings.theme.customTokens.secondaryAccent || '#DC2626');
+    const tintRgb = hexToRgbTuple(settings.theme.customTokens.surfaceTint || '#4A0408');
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const rect = canvas.getBoundingClientRect();
+    canvas.width = Math.max(260, Math.floor(rect.width * dpr));
+    canvas.height = Math.max(96, Math.floor(rect.height * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const w = rect.width;
+    const h = rect.height;
+    ctx.clearRect(0, 0, w, h);
+
+    ctx.strokeStyle = `rgba(${accentRgb}, 0.2)`;
+    ctx.lineWidth = 1;
+    [-6, 0, 6].forEach((db) => {
+      const y = h / 2 - (db / 14) * (h / 2);
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(w, y);
+      ctx.stroke();
+    });
+
+    const pts = sampleMasteringResponseCurve(
+      140,
+      25,
+      20000,
+      noxEngine.getContextSampleRate(),
+      settings.eq,
+      aiMaster.highFreqAirDb,
+      isMasterActive,
+      false
+    );
+
+    const mapDbToY = (db: number) => h / 2 - (Math.max(-13, Math.min(13, db)) / 14) * (h / 2);
+    ctx.beginPath();
+    pts.forEach((pt, idx) => {
+      const x = pt.normX * w;
+      const y = mapDbToY(pt.db);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+
+    const strokeGrad = ctx.createLinearGradient(0, 0, w, 0);
+    strokeGrad.addColorStop(0, `rgb(${accentRgb})`);
+    strokeGrad.addColorStop(0.65, `rgb(${secRgb})`);
+    strokeGrad.addColorStop(1, '#FFFFFF');
+    ctx.strokeStyle = isMasterActive || settings.eq.enabled ? strokeGrad : 'rgba(161,161,170,0.35)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.lineTo(w, h / 2);
+    ctx.lineTo(0, h / 2);
+    ctx.closePath();
+    const fillGrad = ctx.createLinearGradient(0, 0, 0, h);
+    fillGrad.addColorStop(0, `rgba(${secRgb}, 0.3)`);
+    fillGrad.addColorStop(1, `rgba(${tintRgb}, 0.08)`);
+    ctx.fillStyle = isMasterActive || settings.eq.enabled ? fillGrad : 'rgba(161,161,170,0.06)';
+    ctx.fill();
+  }, [settings.eq, aiMaster.highFreqAirDb, isMasterActive, settings.theme.customTokens]);
 
   // Analyze current track's true PCM peak/RMS/crest telemetry when track switches
   useEffect(() => {
@@ -265,7 +339,6 @@ export function AiMasterView({
     }
   };
 
-  const isMasterActive = aiMaster.enabled && !aiMaster.abBypass;
   const activePostAnalysis = track.masteredInfo?.postAnalysis || null;
   const activePreAnalysis = track.masteredInfo?.preAnalysis || sourceAnalysis;
 
@@ -491,6 +564,41 @@ export function AiMasterView({
                 : `${metrics.dynamicRangeDb.toFixed(1)} dB`}
           </p>
         </div>
+
+        {(activePreAnalysis?.lowPct !== undefined || activePostAnalysis?.lowPct !== undefined) && (
+          <div className="col-span-2 sm:col-span-3 lg:col-span-6 pt-3 border-t border-white/10 grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px]">
+            {activePreAnalysis?.lowPct !== undefined && (
+              <div className="space-y-1">
+                <div className="flex justify-between text-zinc-400">
+                  <span>{activePostAnalysis ? 'Original Spectral Balance' : 'Source Spectral Balance'}</span>
+                  <span className="font-mono text-zinc-200">
+                    Low {activePreAnalysis.lowPct}% · Mid {activePreAnalysis.midPct}% · Air {activePreAnalysis.highPct}%
+                  </span>
+                </div>
+                <div className="h-1.5 rounded-full bg-black/70 overflow-hidden flex border border-white/10">
+                  <div style={{ width: `${activePreAnalysis.lowPct}%`, backgroundColor: 'var(--nox-accent-primary)' }} />
+                  <div style={{ width: `${activePreAnalysis.midPct}%`, backgroundColor: 'rgba(255,255,255,0.45)' }} />
+                  <div style={{ width: `${activePreAnalysis.highPct}%`, backgroundColor: 'var(--nox-accent-secondary)' }} />
+                </div>
+              </div>
+            )}
+            {activePostAnalysis?.lowPct !== undefined && (
+              <div className="space-y-1">
+                <div className="flex justify-between text-zinc-400">
+                  <span>Mastered Spectral Balance</span>
+                  <span className="font-mono" style={{ color: 'var(--nox-accent-secondary)' }}>
+                    Low {activePostAnalysis.lowPct}% · Mid {activePostAnalysis.midPct}% · Air {activePostAnalysis.highPct}%
+                  </span>
+                </div>
+                <div className="h-1.5 rounded-full bg-black/70 overflow-hidden flex border border-white/10">
+                  <div style={{ width: `${activePostAnalysis.lowPct}%`, backgroundColor: 'var(--nox-accent-primary)' }} />
+                  <div style={{ width: `${activePostAnalysis.midPct}%`, backgroundColor: 'rgba(255,255,255,0.55)' }} />
+                  <div style={{ width: `${activePostAnalysis.highPct}%`, backgroundColor: 'var(--nox-accent-secondary)' }} />
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Two-Column Studio Controls + Automatic Track Replacement / Exporter */}
@@ -550,6 +658,19 @@ export function AiMasterView({
                 className="w-full nox-slider"
               />
             </div>
+          </div>
+
+          <div
+            className="rounded-xl bg-black border p-2.5 space-y-1.5"
+            style={{ borderColor: 'rgba(var(--nox-accent-rgb), 0.3)' }}
+          >
+            <div className="flex items-center justify-between text-[11px] text-zinc-400">
+              <span>32-Bit Mastering Transfer Curve (EQ + 13.5 kHz Air)</span>
+              <span className="font-mono" style={{ color: 'var(--nox-accent-secondary)' }}>
+                {aiMaster.abBypass ? 'Bypassed (Dry Ref)' : isMasterActive ? 'Live' : 'EQ Only'}
+              </span>
+            </div>
+            <canvas ref={masterCurveCanvasRef} className="w-full h-24 block" />
           </div>
 
           {blueprint ? (
@@ -846,13 +967,26 @@ export function AiMasterView({
                   </p>
                 </div>
 
-                <div className="flex items-center gap-4 font-mono text-[11px] tabular-nums shrink-0">
+                <div className="flex items-center gap-3 font-mono text-[11px] tabular-nums shrink-0">
                   <span className="text-zinc-400">
                     Pre: {item.preAnalysis.rmsDb.toFixed(1)} RMS / {item.preAnalysis.peakDb.toFixed(1)} Pk
                   </span>
                   <span style={{ color: 'var(--nox-accent-secondary)' }}>
                     Post: {item.postAnalysis.rmsDb.toFixed(1)} RMS / {item.postAnalysis.peakDb.toFixed(1)} Pk
                   </span>
+                  {item.blueprint && (
+                    <button
+                      onClick={() => {
+                        if (item.blueprint) {
+                          onApplyBlueprint(item.blueprint);
+                          setStatusMsg(`Loaded mastering blueprint from "${item.trackTitle}" history into live 32-bit DSP.`);
+                        }
+                      }}
+                      className="font-sans px-2.5 py-1 rounded-lg border border-white/15 text-[11px] text-zinc-200 hover:bg-white/10 transition-colors"
+                    >
+                      Recall Blueprint
+                    </button>
+                  )}
                 </div>
               </div>
             ))}

@@ -15,6 +15,7 @@ import {
   getNativeForegroundContext,
   isTauriRuntime,
   NativeForegroundContext,
+  sampleNativeAudioSessions,
 } from '../core/desktopBridge';
 import { EQ_PRESETS, GAMING_PROFILES, SIMULATED_APP_CONTEXTS } from '../data/presets';
 import {
@@ -40,7 +41,7 @@ interface AdaptiveViewProps {
   onSaveCustomProfile: (profile: CustomAdaptiveProfile) => void;
   onDeleteCustomProfile: (profileId: string) => void;
   onSelectPerformancePreset: (preset: PerformancePresetId) => void;
-  onToggleSidechainMic: () => Promise<void>;
+  onToggleSidechainMic: () => Promise<boolean>;
   onAddRule: (rule: AdaptiveRule) => void;
   onToggleRule: (ruleId: string) => void;
   onDeleteRule: (ruleId: string) => void;
@@ -74,6 +75,8 @@ export function AdaptiveView({
   const [newLabel, setNewLabel] = useState('');
   const [newProfile, setNewProfile] = useState<GamingProfileId>('fps_competitive');
   const [nativeContext, setNativeContext] = useState<NativeForegroundContext | null>(null);
+  const [activeWasapiCount, setActiveWasapiCount] = useState(0);
+  const [micNotice, setMicNotice] = useState<string | null>(null);
   const tauriActive = isTauriRuntime();
 
   // Custom Profile Builder state
@@ -88,8 +91,13 @@ export function AdaptiveView({
     if (!tauriActive) return;
     let alive = true;
     const poll = async () => {
-      const ctx = await getNativeForegroundContext();
-      if (alive && ctx) setNativeContext(ctx);
+      const [ctx, sessions] = await Promise.all([
+        getNativeForegroundContext(),
+        sampleNativeAudioSessions(),
+      ]);
+      if (!alive) return;
+      if (ctx) setNativeContext(ctx);
+      if (sessions) setActiveWasapiCount(sessions.filter((s) => s.is_active).length);
     };
     poll();
     const id = window.setInterval(poll, 2500);
@@ -144,7 +152,19 @@ export function AdaptiveView({
 
         <div className="flex flex-wrap items-center gap-2.5">
           <button
-            onClick={onToggleSidechainMic}
+            onClick={async () => {
+              const wasActive = adaptive.useLiveSidechainMic;
+              const nextActive = await onToggleSidechainMic();
+              if (!wasActive && !nextActive) {
+                setMicNotice(
+                  'Microphone sidechain permission was denied or is unavailable in this browser context.'
+                );
+              } else if (nextActive) {
+                setMicNotice('Live microphone sidechain active: ducking responds to ambient input.');
+              } else {
+                setMicNotice(null);
+              }
+            }}
             className={`px-3.5 py-2 rounded-xl text-xs font-medium border flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
               adaptive.useLiveSidechainMic
                 ? 'nox-active-surface text-white'
@@ -184,6 +204,21 @@ export function AdaptiveView({
           </button>
         </div>
       </div>
+
+      {micNotice && (
+        <div
+          className="rounded-xl border px-4 py-2.5 text-xs text-zinc-200 flex items-center justify-between gap-3"
+          style={{
+            backgroundColor: 'rgba(var(--nox-tint-rgb), 0.42)',
+            borderColor: 'rgba(var(--nox-accent-rgb), 0.45)',
+          }}
+        >
+          <span>{micNotice}</span>
+          <button onClick={() => setMicNotice(null)} className="text-zinc-400 hover:text-white text-[11px]">
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Performance Mode Selector */}
       <div className="nox-glass p-5 space-y-3">
@@ -299,7 +334,7 @@ export function AdaptiveView({
               </h2>
               <p className="text-xs text-zinc-400 mt-0.5">
                 {tauriActive
-                  ? `Connected to Native Desktop IPC (${nativeContext?.process_name || 'polling...'})`
+                  ? `Native Desktop IPC (${nativeContext?.process_name || 'polling...'} · ${activeWasapiCount} active WASAPI sessions)`
                   : 'Browser sandbox preview — simulate Windows foreground switching (real Win32 HWND monitoring runs inside Tauri 2)'}
               </p>
             </div>
@@ -469,7 +504,11 @@ export function AdaptiveView({
               }`}
             >
               <span className="font-medium block">Preserve Environmental Audio</span>
-              <span className="text-[11px] text-zinc-400">Prioritize external spatial cues</span>
+              <span className="text-[11px] text-zinc-400">
+                {adaptive.preserveEnvironmentalAudio
+                  ? 'Early -52 dBFS onset + steeper ducking curve'
+                  : 'Standard -38 dBFS external onset threshold'}
+              </span>
             </button>
 
             <button

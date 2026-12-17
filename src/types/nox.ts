@@ -23,6 +23,9 @@ export interface SignalAnalysisMetrics {
   clippedSamples: number;
   sampleRate: number;
   duration: number;
+  lowPct?: number;
+  midPct?: number;
+  highPct?: number;
 }
 
 export interface MasteredTrackInfo {
@@ -241,7 +244,9 @@ export type VisualizerMode =
   | 'oscilloscope'
   | 'liquid_wave'
   | 'spectrum'
-  | 'cinematic';
+  | 'cinematic'
+  | 'frequency_tunnel'
+  | 'landscape_3d';
 
 export type VisualizerQuality = 'low' | 'balanced' | 'ultra';
 
@@ -252,6 +257,7 @@ export type VisualizerColorPreset =
   | 'purple'
   | 'emerald'
   | 'monochrome'
+  | 'theme'
   | 'custom';
 
 export type VisualizerBackgroundStyle = 'pure_black' | 'obsidian_vignette' | 'ambient_aura';
@@ -369,6 +375,8 @@ export interface AudioMetrics {
   transientDelta: number;
   externalSignalDb: number;
   adaptiveGain: number; // 0 to 1
+  compressorReductionDb: number; // dB of gain reduction (<= 0)
+  appliedNormalizationDb: number; // active normalization trim in dB
   isClippingProtected: boolean;
 }
 

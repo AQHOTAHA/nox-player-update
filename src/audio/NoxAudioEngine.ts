@@ -1,3 +1,5 @@
+import { computeAdaptiveTargetGain } from '../core/adaptiveMatcher';
+import { computeChannelListRmsDb, computeNormalizationDb } from '../core/dspMath';
 import { EQ_FREQUENCIES_10, EQ_FREQUENCIES_20 } from '../data/presets';
 import { loadTrackBlob } from '../db/noxDb';
 import { AppSettings, AudioMetrics, EqBandCount } from '../types/nox';
@@ -5,6 +7,13 @@ import { renderStudioTrackBuffer } from './studioTracks';
 
 function dbToGain(db: number): number {
   return Math.pow(10, db / 20);
+}
+
+export class PlaybackSupersededError extends Error {
+  constructor() {
+    super('Playback request was superseded by a newer track selection.');
+    this.name = 'PlaybackSupersededError';
+  }
 }
 
 /**
@@ -36,6 +45,7 @@ type PlaybackCallbacks = {
 export class NoxAudioEngine {
   private ctx: AudioContext | null = null;
   private bufferCache = new Map<string, AudioBuffer>();
+  private measuredRmsDbCache = new Map<string, number>();
 
   // Playback deck state
   private activeSource: AudioBufferSourceNode | null = null;
@@ -100,6 +110,10 @@ export class NoxAudioEngine {
   private nativeSessionUpdatedAt = 0;
   private motionAngleRad = 0;
   private lastTickTime = performance.now();
+  private loadRequestId = 0;
+  private appliedNormalizationDb = 0;
+  private lastReplayGainDb = 0;
+  private crossfadeDispatchedForSource = false;
 
   public setExternalSessionPeak(peakLinear: number | null): void {
     if (peakLinear === null || !Number.isFinite(peakLinear) || peakLinear < 0) {
@@ -213,6 +227,9 @@ export class NoxAudioEngine {
 
     this.lastSettings = settings;
     this.applySettings(settings);
+    if (settings.outputDeviceId && settings.outputDeviceId !== 'default') {
+      void this.setOutputDevice(settings.outputDeviceId);
+    }
     this.startLoop();
 
     return ctx;
@@ -322,8 +339,11 @@ export class NoxAudioEngine {
     this.masterGainNode.connect(this.analyserNode);
   }
 
-  public applySettings(settings: AppSettings, trackReplayGainDb = 0) {
+  public applySettings(settings: AppSettings, trackReplayGainDb?: number) {
     this.lastSettings = settings;
+    if (trackReplayGainDb !== undefined) {
+      this.lastReplayGainDb = trackReplayGainDb;
+    }
     if (!this.ctx) return;
 
     const now = this.ctx.currentTime;
@@ -395,7 +415,7 @@ export class NoxAudioEngine {
       if (this.widthDelayR) {
         const delaySec = settings.spatial.headphoneOptimized
           ? 0.004 + (settings.spatial.stereoWidth - 0.5) * 0.008
-          : 0.001;
+          : 0.001 + Math.max(0, settings.spatial.stereoWidth - 0.8) * 0.004;
         this.widthDelayR.delayTime.setTargetAtTime(Math.max(0.0005, delaySec), now, 0.04);
       }
       this.updatePannerPosition(
@@ -407,6 +427,12 @@ export class NoxAudioEngine {
       const intensity = settings.spatial.spatialIntensity;
       this.spatialDryGain?.gain.setTargetAtTime(Math.max(0.08, 1 - intensity * 0.88), now, 0.04);
       this.spatialWetGain?.gain.setTargetAtTime(0.35 + intensity * 0.8, now, 0.04);
+      if (this.widthDelayR) {
+        const delaySec = settings.spatial.headphoneOptimized
+          ? 0.004 + (settings.spatial.stereoWidth - 0.5) * 0.008
+          : 0.001 + Math.max(0, settings.spatial.stereoWidth - 0.8) * 0.004;
+        this.widthDelayR.delayTime.setTargetAtTime(Math.max(0.0005, delaySec), now, 0.04);
+      }
     }
 
     // Compressor & Limiter
@@ -428,10 +454,15 @@ export class NoxAudioEngine {
       this.limiterNode.ratio.setTargetAtTime(settings.eq.limiterEnabled ? 20 : 1, now, 0.02);
     }
 
-    // Loudness Normalization (ReplayGain)
+    // Loudness Normalization (explicit ReplayGain tag or integrated buffer RMS toward -14 dBFS)
+    const measuredRmsDb = this.currentTrackId
+      ? (this.measuredRmsDbCache.get(this.currentTrackId) ?? null)
+      : null;
+    this.appliedNormalizationDb = settings.eq.loudnessNormalization
+      ? computeNormalizationDb(measuredRmsDb, this.lastReplayGainDb)
+      : 0;
     if (this.normalizationGain) {
-      const normGain = settings.eq.loudnessNormalization ? dbToGain(trackReplayGainDb) : 1.0;
-      this.normalizationGain.gain.setTargetAtTime(normGain, now, 0.04);
+      this.normalizationGain.gain.setTargetAtTime(dbToGain(this.appliedNormalizationDb), now, 0.04);
     }
 
     // Master Volume
@@ -447,13 +478,24 @@ export class NoxAudioEngine {
     }
   }
 
+  private measureAndCacheBufferRms(trackId: string, buffer: AudioBuffer) {
+    if (this.measuredRmsDbCache.has(trackId)) return;
+    const channels: Float32Array[] = [];
+    for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+      channels.push(buffer.getChannelData(ch));
+    }
+    this.measuredRmsDbCache.set(trackId, computeChannelListRmsDb(channels));
+  }
+
   private updatePannerPosition(azimuthDeg: number, elevationDeg: number, distance: number) {
     if (!this.spatialPanner || !this.ctx) return;
+    const clampedEl = Math.max(-45, Math.min(45, elevationDeg));
+    const clampedDist = Math.max(0.6, Math.min(4.0, distance));
     const az = (azimuthDeg * Math.PI) / 180;
-    const el = (elevationDeg * Math.PI) / 180;
-    const x = distance * Math.cos(el) * Math.sin(az);
-    const y = distance * Math.sin(el);
-    const z = -distance * Math.cos(el) * Math.cos(az);
+    const el = (clampedEl * Math.PI) / 180;
+    const x = clampedDist * Math.cos(el) * Math.sin(az);
+    const y = clampedDist * Math.sin(el);
+    const z = -clampedDist * Math.cos(el) * Math.cos(az);
     const now = this.ctx.currentTime;
     this.spatialPanner.positionX.setTargetAtTime(x, now, 0.03);
     this.spatialPanner.positionY.setTargetAtTime(y, now, 0.03);
@@ -462,6 +504,7 @@ export class NoxAudioEngine {
 
   public invalidateTrackCache(trackId: string): void {
     this.bufferCache.delete(trackId);
+    this.measuredRmsDbCache.delete(trackId);
   }
 
   private pruneBufferCache(protectedTrackIds: (string | null)[]): void {
@@ -471,6 +514,7 @@ export class NoxAudioEngine {
       if (this.bufferCache.size <= 8) break;
       if (!keep.has(key)) {
         this.bufferCache.delete(key);
+        this.measuredRmsDbCache.delete(key);
       }
     }
   }
@@ -499,6 +543,7 @@ export class NoxAudioEngine {
       if (buffer) {
         this.pruneBufferCache([this.currentTrackId, trackId]);
         this.bufferCache.set(trackId, buffer);
+        this.measureAndCacheBufferRms(trackId, buffer);
       }
     } catch {
       // Preload failures are non-fatal; normal playback handles error reporting
@@ -521,15 +566,22 @@ export class NoxAudioEngine {
     startAtSeconds = 0,
     preferStoredBlob = false
   ): Promise<number> {
+    const requestId = ++this.loadRequestId;
     const ctx = this.ensureContext(settings);
     if (ctx.state === 'suspended') {
       await ctx.resume();
+    }
+    if (requestId !== this.loadRequestId) {
+      throw new PlaybackSupersededError();
     }
 
     let buffer = this.bufferCache.get(trackId);
     if (!buffer) {
       if (!isBuiltIn || preferStoredBlob) {
         const raw = await loadTrackBlob(trackId);
+        if (requestId !== this.loadRequestId) {
+          throw new PlaybackSupersededError();
+        }
         if (raw) {
           buffer = await ctx.decodeAudioData(raw.slice(0));
         } else if (!isBuiltIn) {
@@ -539,9 +591,13 @@ export class NoxAudioEngine {
       if (!buffer) {
         buffer = await renderStudioTrackBuffer(trackId, ctx.sampleRate);
       }
+      if (requestId !== this.loadRequestId) {
+        throw new PlaybackSupersededError();
+      }
       this.pruneBufferCache([this.currentTrackId, trackId]);
       this.bufferCache.set(trackId, buffer);
     }
+    this.measureAndCacheBufferRms(trackId, buffer);
 
     this.stopCurrentSource(settings.eq.crossfadeSeconds);
     this.currentTrackId = trackId;
@@ -571,9 +627,11 @@ export class NoxAudioEngine {
     source.connect(deckGain);
     deckGain.connect(this.preampNode);
 
+    this.crossfadeDispatchedForSource = false;
     const expectedTrackId = this.currentTrackId;
     source.onended = () => {
       if (this.activeSource === source && this.isPlaying) {
+        if (this.crossfadeDispatchedForSource) return;
         const elapsed = this.getCurrentTime();
         if (this.currentBuffer && elapsed >= this.currentBuffer.duration - 0.35 && this.currentTrackId === expectedTrackId) {
           this.isPlaying = false;
@@ -603,7 +661,7 @@ export class NoxAudioEngine {
     if (crossfadeSec > 0.2 && this.isPlaying) {
       const fade = Math.min(2.5, crossfadeSec * 0.5);
       oldGain.gain.cancelScheduledValues(now);
-      oldGain.gain.setValueAtTime(oldGain.gain.value, now);
+      oldGain.gain.setValueAtTime(Math.max(0.001, oldGain.gain.value), now);
       oldGain.gain.exponentialRampToValueAtTime(0.0001, now + fade);
       setTimeout(() => {
         try {
@@ -722,8 +780,24 @@ export class NoxAudioEngine {
   }
 
   public async setOutputDevice(deviceId: string): Promise<boolean> {
-    this.currentSinkId = deviceId;
+    this.currentSinkId = deviceId || 'default';
     if (!this.ctx || !this.analyserNode) return true;
+
+    if (this.currentSinkId === 'default') {
+      try {
+        this.analyserNode.disconnect();
+        this.analyserNode.connect(this.ctx.destination);
+        if (this.sinkAudioEl) {
+          this.sinkAudioEl.pause();
+          this.sinkAudioEl.srcObject = null;
+        }
+        this.mediaDest = null;
+        this.sinkAudioEl = null;
+        return true;
+      } catch {
+        return false;
+      }
+    }
 
     try {
       const anyEl = HTMLMediaElement.prototype as unknown as { setSinkId?: (id: string) => Promise<void> };
@@ -740,13 +814,15 @@ export class NoxAudioEngine {
       const audioWithSink = this.sinkAudioEl as HTMLAudioElement & {
         setSinkId: (id: string) => Promise<void>;
       };
-      await audioWithSink.setSinkId(deviceId);
+      await audioWithSink.setSinkId(this.currentSinkId);
       await this.sinkAudioEl?.play().catch(() => {});
       return true;
     } catch {
       try {
         this.analyserNode.disconnect();
         this.analyserNode.connect(this.ctx.destination);
+        this.mediaDest = null;
+        this.sinkAudioEl = null;
       } catch {
         // ignore
       }
@@ -769,7 +845,30 @@ export class NoxAudioEngine {
       this.lastTickTime = nowMs;
 
       if (this.currentBuffer && this.callbacks) {
-        this.callbacks.onTimeUpdate(this.getCurrentTime(), this.currentBuffer.duration);
+        const elapsed = this.getCurrentTime();
+        this.callbacks.onTimeUpdate(elapsed, this.currentBuffer.duration);
+
+        // Proactive auto-crossfade handoff at end of track
+        if (
+          this.isPlaying &&
+          this.lastSettings &&
+          this.lastSettings.eq.crossfadeSeconds > 0.25 &&
+          this.lastSettings.repeatMode !== 'one' &&
+          !this.crossfadeDispatchedForSource &&
+          elapsed > 0.5
+        ) {
+          const remainingRealSec =
+            (this.currentBuffer.duration - elapsed) / Math.max(0.25, this.playbackRate);
+          const fadeLead = Math.min(
+            2.5,
+            this.lastSettings.eq.crossfadeSeconds * 0.5,
+            this.currentBuffer.duration * 0.25
+          );
+          if (remainingRealSec <= fadeLead && remainingRealSec > 0.04) {
+            this.crossfadeDispatchedForSource = true;
+            this.callbacks.onTrackEnded();
+          }
+        }
       }
 
       // Animate 8D Motion orbital trajectory
@@ -853,13 +952,10 @@ export class NoxAudioEngine {
           externalSignalDb = baseByApp[appId] ?? -56;
         }
 
-        let targetAdaptive = 1.0;
-        if (this.lastSettings.adaptive.enabled && !this.lastSettings.adaptive.manualOverride) {
-          const { sensitivity, minVolume, maxVolume } = this.lastSettings.adaptive;
-          const activityNorm = Math.max(0, Math.min(1, (externalSignalDb + 46) / 32));
-          const duckAmount = activityNorm * sensitivity;
-          targetAdaptive = maxVolume - duckAmount * (maxVolume - minVolume);
-        }
+        const targetAdaptive = computeAdaptiveTargetGain(
+          externalSignalDb,
+          this.lastSettings.adaptive
+        );
 
         const tauSec = Math.max(0.05, this.lastSettings.adaptive.responseSpeedMs / 1000);
         const alpha = 1 - Math.exp(-dt / tauSec);
@@ -884,6 +980,10 @@ export class NoxAudioEngine {
           transientDelta,
           externalSignalDb,
           adaptiveGain: this.adaptiveMultiplier,
+          compressorReductionDb: this.compressorNode
+            ? Number(this.compressorNode.reduction.toFixed(2))
+            : 0,
+          appliedNormalizationDb: Number(this.appliedNormalizationDb.toFixed(2)),
           isClippingProtected: peakDb > -1.0 && this.lastSettings.eq.limiterEnabled,
         });
       }

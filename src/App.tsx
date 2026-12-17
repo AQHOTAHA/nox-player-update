@@ -25,7 +25,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import { noxEngine } from './audio/NoxAudioEngine';
+import { noxEngine, PlaybackSupersededError } from './audio/NoxAudioEngine';
 import { BUILTIN_TRACKS, parseTrackMetadataFromFile } from './audio/studioTracks';
 import { MasterRenderResult } from './audio/wavExport';
 import { AdaptiveView } from './components/AdaptiveView';
@@ -54,10 +54,15 @@ import {
   sampleNativeAudioSessions,
   saveDesktopAdaptiveRule,
 } from './core/desktopBridge';
+import { isDuplicateTrackCandidate } from './core/libraryEngine';
+import { interpolateBandGains } from './core/dspMath';
 import { noxEvents } from './core/noxEvents';
 import {
   computeNextTrackId,
   computePrevTrackId,
+  enqueueTrackLast,
+  enqueueTrackNext,
+  removeTrackFromQueue,
   reorderIds,
   resolveQueueTracks,
 } from './core/queueEngine';
@@ -123,6 +128,8 @@ const INITIAL_METRICS: AudioMetrics = {
   transientDelta: 0,
   externalSignalDb: -58,
   adaptiveGain: 1,
+  compressorReductionDb: 0,
+  appliedNormalizationDb: 0,
   isClippingProtected: false,
 };
 
@@ -168,10 +175,55 @@ export default function App() {
   const [metrics, setMetrics] = useState<AudioMetrics>(INITIAL_METRICS);
   const [hydrated, setHydrated] = useState(false);
   const [scrollY, setScrollY] = useState(0);
+  const [transitionToast, setTransitionToast] = useState<{
+    id: number;
+    kind: 'track' | 'profile' | 'error';
+    title: string;
+    subtitle: string;
+  } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const scrollRafRef = useRef<number | null>(null);
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+
+  const notifyTransition = useCallback(
+    (kind: 'track' | 'profile' | 'error', title: string, subtitle: string) => {
+      if (kind !== 'error' && !settingsRef.current.startup.desktopNotifications) {
+        return;
+      }
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      const id = Date.now();
+      setTransitionToast({ id, kind, title, subtitle });
+      toastTimerRef.current = window.setTimeout(() => {
+        setTransitionToast((prev) => (prev?.id === id ? null : prev));
+      }, 3200);
+
+      if (
+        typeof document !== 'undefined' &&
+        document.hidden &&
+        typeof Notification !== 'undefined' &&
+        Notification.permission === 'granted'
+      ) {
+        try {
+          new Notification(title, { body: subtitle, silent: true });
+        } catch {
+          // Ignore notification sandbox restrictions
+        }
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   const tracksRef = useRef(tracks);
   tracksRef.current = tracks;
@@ -215,6 +267,11 @@ export default function App() {
         return s
           ? {
               ...b,
+              title: s.title || b.title,
+              artist: s.artist || b.artist,
+              album: s.album || b.album,
+              replayGainDb: s.replayGainDb ?? b.replayGainDb,
+              lyrics: s.lyrics ?? b.lyrics,
               isFavorite: s.isFavorite,
               lastPlayedAt: s.lastPlayedAt,
               playCount: s.playCount,
@@ -449,10 +506,13 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [isPlaying, hydrated]);
 
+  const playRequestSeqRef = useRef(0);
+
   const playTrackById = useCallback(async (trackId: string) => {
     const target = tracksRef.current.find((t) => t.id === trackId);
     if (!target) return;
 
+    const seq = ++playRequestSeqRef.current;
     setCurrentTrackId(target.id);
     setCurrentTime(0);
 
@@ -465,8 +525,18 @@ export default function App() {
         0,
         Boolean(target.hasMasteredOverride)
       );
+      if (seq !== playRequestSeqRef.current) return;
+
       setDuration(realDuration);
       setIsPlaying(true);
+
+      noxEvents.emit({
+        type: 'playback:track',
+        trackId: target.id,
+        title: target.title,
+        artist: target.artist,
+      });
+      notifyTransition('track', target.title, `${target.artist} · ${target.format}`);
 
       const updated: Track = {
         ...target,
@@ -478,15 +548,20 @@ export default function App() {
       setTracks((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
       await saveTrackRecord(updated);
     } catch (err) {
+      if (err instanceof PlaybackSupersededError || seq !== playRequestSeqRef.current) {
+        return;
+      }
       console.error('Playback error:', err);
+      const msg = err instanceof Error ? err.message : 'Playback failed';
       noxEvents.emit({
         type: 'runtime:error',
         scope: 'playback',
-        message: err instanceof Error ? err.message : 'Playback failed',
+        message: msg,
       });
+      notifyTransition('error', 'Playback Error', msg);
       setIsPlaying(false);
     }
-  }, []);
+  }, [notifyTransition]);
 
   // Pre-decode next queued track ahead of completion when gaplessPlayback is enabled
   useEffect(() => {
@@ -599,6 +674,9 @@ export default function App() {
       if (!isTyping && e.code === 'Space') {
         e.preventDefault();
         handleTogglePlay();
+      } else if (!isTyping && !e.ctrlKey && !e.metaKey && !e.altKey && e.code === 'KeyM') {
+        e.preventDefault();
+        setSettings((prev) => ({ ...prev, muted: !prev.muted }));
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -650,26 +728,35 @@ export default function App() {
     });
   }, [handlePrev, handleNext, playTrackById, currentTime, duration]);
 
-  // Local audio file & folder importer with duplicate detection
-  const handleImportFiles = async (fileList: FileList) => {
+  // Local audio file & folder importer with batch + library duplicate detection
+  const handleImportFiles = async (
+    fileList: FileList | File[],
+    onProgress?: (done: number, total: number, fileName: string) => void
+  ) => {
     const validExts = new Set(['mp3', 'wav', 'flac', 'aac', 'm4a', 'ogg', 'opus']);
     const artworkPool = BUILTIN_TRACKS.map((b) => b.artworkUrl);
+    const files = Array.from(fileList);
     const imported: Track[] = [];
     let skippedDuplicates = 0;
+    let skippedUnsupported = 0;
 
     const existingList = [...tracksRef.current];
     const audioCtxForDecode = new AudioContext();
     try {
-      for (let i = 0; i < fileList.length; i++) {
-        const file = fileList[i];
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        onProgress?.(i, files.length, file.name);
         const ext = file.name.split('.').pop()?.toLowerCase() || '';
-        if (!validExts.has(ext) && !file.type.startsWith('audio/')) continue;
+        if (!validExts.has(ext) && !file.type.startsWith('audio/')) {
+          skippedUnsupported++;
+          continue;
+        }
 
         const meta = parseTrackMetadataFromFile(file);
-        const dupByFile = existingList.some(
-          (t) => t.fileName === file.name && t.fileSize === file.size
-        );
-        if (dupByFile) {
+        const batchPool = [...existingList, ...imported];
+        if (
+          batchPool.some((t) => t.fileName === file.name && t.fileSize === file.size)
+        ) {
           skippedDuplicates++;
           continue;
         }
@@ -682,16 +769,19 @@ export default function App() {
           decodedDuration = decoded.duration;
           sampleRate = decoded.sampleRate;
         } catch {
+          skippedUnsupported++;
           continue;
         }
 
-        const dupByMeta = [...existingList, ...imported].some(
-          (t) =>
-            t.title.toLowerCase() === meta.title.toLowerCase() &&
-            t.artist.toLowerCase() === meta.artist.toLowerCase() &&
-            Math.abs(t.duration - decodedDuration) < 1.5
-        );
-        if (dupByMeta) {
+        if (
+          isDuplicateTrackCandidate(batchPool, {
+            fileName: file.name,
+            fileSize: file.size,
+            title: meta.title,
+            artist: meta.artist,
+            duration: decodedDuration,
+          })
+        ) {
           skippedDuplicates++;
           continue;
         }
@@ -704,7 +794,7 @@ export default function App() {
           duration: decodedDuration,
           format: `${meta.format} · ${(sampleRate / 1000).toFixed(1)} kHz`,
           sampleRate,
-          artworkUrl: artworkPool[(tracksRef.current.length + imported.length) % artworkPool.length],
+          artworkUrl: artworkPool[(existingList.length + imported.length) % artworkPool.length],
           accentColor: i % 2 === 0 ? '#9E0B14' : '#B91C1C',
           isBuiltIn: false,
           isFavorite: false,
@@ -719,6 +809,7 @@ export default function App() {
         await saveTrackRecord(track, arrayBuf);
         imported.push(track);
       }
+      onProgress?.(files.length, files.length, '');
     } finally {
       await audioCtxForDecode.close().catch(() => {});
     }
@@ -728,11 +819,20 @@ export default function App() {
     }
     if (skippedDuplicates > 0) {
       noxEvents.emit({ type: 'library:duplicates', skippedCount: skippedDuplicates });
-      setImportNotice(
-        `Imported ${imported.length} track(s); skipped ${skippedDuplicates} duplicate file(s) already in your library.`
-      );
-    } else if (imported.length > 0) {
-      setImportNotice(`Imported ${imported.length} audio file(s) into IndexedDB.`);
+    }
+
+    const parts: string[] = [];
+    if (imported.length > 0) {
+      parts.push(`Imported ${imported.length} track${imported.length === 1 ? '' : 's'} into IndexedDB`);
+    }
+    if (skippedDuplicates > 0) {
+      parts.push(`skipped ${skippedDuplicates} duplicate${skippedDuplicates === 1 ? '' : 's'}`);
+    }
+    if (skippedUnsupported > 0) {
+      parts.push(`ignored ${skippedUnsupported} unsupported/unreadable file${skippedUnsupported === 1 ? '' : 's'}`);
+    }
+    if (parts.length > 0) {
+      setImportNotice(`${parts.join('; ')}.`);
     }
   };
 
@@ -744,9 +844,59 @@ export default function App() {
     await saveTrackRecord(updated);
   };
 
+  const handleUpdateTrackMetadata = async (
+    trackId: string,
+    patch: Partial<Pick<Track, 'title' | 'artist' | 'album' | 'replayGainDb' | 'lyrics'>>
+  ) => {
+    const target = tracksRef.current.find((t) => t.id === trackId);
+    if (!target) return;
+    const updated: Track = {
+      ...target,
+      ...patch,
+      title: patch.title !== undefined ? patch.title.trim() || target.title : target.title,
+      artist: patch.artist !== undefined ? patch.artist.trim() || target.artist : target.artist,
+      album: patch.album !== undefined ? patch.album.trim() || target.album : target.album,
+    };
+    setTracks((prev) => prev.map((t) => (t.id === trackId ? updated : t)));
+    await saveTrackRecord(updated);
+    if (trackId === currentTrackIdRef.current) {
+      noxEngine.applySettings(settingsRef.current, updated.replayGainDb ?? 0);
+    }
+  };
+
   const handleDeleteTrack = async (trackId: string) => {
     await deleteTrackRecord(trackId);
-    setTracks((prev) => prev.filter((t) => t.id !== trackId));
+    noxEngine.invalidateTrackCache(trackId);
+
+    const remaining = tracksRef.current.filter((t) => t.id !== trackId);
+    setTracks(remaining);
+    setActiveQueueIds((prev) => removeTrackFromQueue(prev, trackId));
+
+    // Clean removed trackId out of all persisted playlists
+    const affectedPlaylists = playlists.filter((pl) => pl.trackIds.includes(trackId));
+    if (affectedPlaylists.length > 0) {
+      const cleaned = playlists.map((pl) =>
+        pl.trackIds.includes(trackId)
+          ? { ...pl, trackIds: pl.trackIds.filter((id) => id !== trackId) }
+          : pl
+      );
+      setPlaylists(cleaned);
+      await Promise.all(
+        affectedPlaylists.map((pl) =>
+          savePlaylist({ ...pl, trackIds: pl.trackIds.filter((id) => id !== trackId) })
+        )
+      );
+    }
+
+    if (currentTrackIdRef.current === trackId && remaining.length > 0) {
+      if (isPlaying) {
+        await playTrackById(remaining[0].id);
+      } else {
+        setCurrentTrackId(remaining[0].id);
+        setCurrentTime(0);
+        setDuration(remaining[0].duration);
+      }
+    }
   };
 
   const handleCreatePlaylist = async (name: string, description: string) => {
@@ -759,6 +909,19 @@ export default function App() {
     };
     await savePlaylist(pl);
     setPlaylists((prev) => [...prev, pl]);
+  };
+
+  const handleRenamePlaylist = async (playlistId: string, name: string, description?: string) => {
+    const pl = playlists.find((p) => p.id === playlistId);
+    const trimmed = name.trim();
+    if (!pl || !trimmed) return;
+    const updated: Playlist = {
+      ...pl,
+      name: trimmed,
+      description: description !== undefined ? description.trim() : pl.description,
+    };
+    await savePlaylist(updated);
+    setPlaylists((prev) => prev.map((p) => (p.id === playlistId ? updated : p)));
   };
 
   const handleAddTrackToPlaylist = async (playlistId: string, trackId: string) => {
@@ -794,6 +957,31 @@ export default function App() {
     const updated = { ...pl, trackIds: nextIds };
     await savePlaylist(updated);
     setPlaylists((prev) => prev.map((p) => (p.id === playlistId ? updated : p)));
+  };
+
+  const handlePlayNextInQueue = (trackId: string) => {
+    setActiveQueueIds((prev) =>
+      enqueueTrackNext(tracksRef.current, prev, currentTrackIdRef.current, trackId)
+    );
+  };
+
+  const handleAddToQueue = (trackId: string) => {
+    setActiveQueueIds((prev) => enqueueTrackLast(tracksRef.current, prev, trackId));
+  };
+
+  const handleRemoveFromQueue = (trackId: string) => {
+    setActiveQueueIds((prev) => {
+      if (prev) return removeTrackFromQueue(prev, trackId);
+      const base = tracksRef.current.map((t) => t.id).filter((id) => id !== trackId);
+      return base.length > 0 ? base : null;
+    });
+  };
+
+  const handleReorderQueue = (fromIndex: number, toIndex: number) => {
+    setActiveQueueIds((prev) => {
+      const base = prev && prev.length > 0 ? prev : tracksRef.current.map((t) => t.id);
+      return reorderIds(base, fromIndex, toIndex);
+    });
   };
 
   const handleSelectEqPreset = (presetId: EqPresetId) => {
@@ -857,6 +1045,12 @@ export default function App() {
         mode: profile.spatialMode,
       },
     }));
+    noxEvents.emit({ type: 'adaptive:profile', profileName: profile.name });
+    notifyTransition(
+      'profile',
+      `Profile: ${profile.name}`,
+      `${EQ_PRESETS[profile.eqPreset].name} · ${profile.spatialMode.replace('_', ' ')}`
+    );
   };
 
   const handleSelectPerformancePreset = (presetMode: PerformancePresetId) => {
@@ -941,6 +1135,12 @@ export default function App() {
         },
       };
     });
+    noxEvents.emit({ type: 'adaptive:profile', profileName: profile.name });
+    notifyTransition(
+      'profile',
+      `Custom Profile: ${profile.name}`,
+      `${eqPreset.name} · ${profile.spatialMode.replace('_', ' ')}`
+    );
   };
 
   const handleDeleteCustomProfile = (profileId: string) => {
@@ -987,15 +1187,24 @@ export default function App() {
         mode: profile.spatialMode,
       },
     }));
+    noxEvents.emit({ type: 'adaptive:profile', profileName: profile.name });
+    notifyTransition(
+      'profile',
+      `${app.displayName} → ${profile.name}`,
+      resolution.matchedRule
+        ? `Matched rule "${resolution.matchedRule.appLabel}"`
+        : `${profile.spatialMode.replace('_', ' ')} adaptive context`
+    );
   };
 
-  const handleToggleSidechainMic = async () => {
+  const handleToggleSidechainMic = async (): Promise<boolean> => {
     const next = !settings.adaptive.useLiveSidechainMic;
     const active = await noxEngine.toggleLiveSidechainMic(next);
     setSettings((prev) => ({
       ...prev,
       adaptive: { ...prev.adaptive, useLiveSidechainMic: active },
     }));
+    return active;
   };
 
   const handleApplyAiBlueprint = (blueprint: AiMasterBlueprint) => {
@@ -1527,6 +1736,8 @@ export default function App() {
                   <LibraryView
                     tracks={tracks}
                     playlists={playlists}
+                    queueTracks={activeQueueTracks}
+                    hasCustomQueue={Boolean(activeQueueIds && activeQueueIds.length > 0)}
                     currentTrackId={currentTrack.id}
                     isPlaying={isPlaying}
                     currentTime={currentTime}
@@ -1538,19 +1749,29 @@ export default function App() {
                       } else if (queueIds === null) {
                         setActiveQueueIds(null);
                       }
-                      if (id === currentTrack.id && isPlaying && !queueIds) handleTogglePlay();
-                      else playTrackById(id);
+                      if (id === currentTrack.id && !queueIds) {
+                        void handleTogglePlay();
+                      } else {
+                        void playTrackById(id);
+                      }
                     }}
                     onToggleFavorite={handleToggleFavorite}
                     onImportFiles={handleImportFiles}
                     onDeleteTrack={handleDeleteTrack}
+                    onUpdateTrackMetadata={handleUpdateTrackMetadata}
                     onRestoreOriginalTrack={handleRestoreOriginalTrack}
                     onVerifyIntegrity={handleVerifyLibraryIntegrity}
                     onCreatePlaylist={handleCreatePlaylist}
+                    onRenamePlaylist={handleRenamePlaylist}
                     onAddTrackToPlaylist={handleAddTrackToPlaylist}
                     onRemoveTrackFromPlaylist={handleRemoveTrackFromPlaylist}
                     onReorderPlaylistTrack={handleReorderPlaylistTrack}
                     onDeletePlaylist={handleDeletePlaylist}
+                    onPlayNextInQueue={handlePlayNextInQueue}
+                    onAddToQueue={handleAddToQueue}
+                    onRemoveFromQueue={handleRemoveFromQueue}
+                    onReorderQueue={handleReorderQueue}
+                    onClearQueue={() => setActiveQueueIds(null)}
                     lowResourceMode={!bloodDripsActive}
                   />
                 )}
@@ -1605,7 +1826,29 @@ export default function App() {
                     onSelectPreset={handleSelectEqPreset}
                     onSetBandGain={handleSetBandGain}
                     onSwitchBandCount={(count: EqBandCount) =>
-                      setSettings((prev) => ({ ...prev, eq: { ...prev.eq, bandCount: count } }))
+                      setSettings((prev) => {
+                        if (prev.eq.bandCount === count) return prev;
+                        if (prev.eq.activePreset !== 'custom') {
+                          return { ...prev, eq: { ...prev.eq, bandCount: count } };
+                        }
+                        return count === 20
+                          ? {
+                              ...prev,
+                              eq: {
+                                ...prev.eq,
+                                bandCount: 20,
+                                gains20: interpolateBandGains(prev.eq.gains10, 10, 20),
+                              },
+                            }
+                          : {
+                              ...prev,
+                              eq: {
+                                ...prev.eq,
+                                bandCount: 10,
+                                gains10: interpolateBandGains(prev.eq.gains20, 20, 10),
+                              },
+                            };
+                      })
                     }
                   />
                 )}
@@ -1705,6 +1948,10 @@ export default function App() {
                     onSelectProfile={handleSelectGamingProfile}
                     onImportSettings={handleImportAppConfig}
                     onClearPlaybackHistory={handleClearPlaybackHistoryNow}
+                    onClearMasterHistory={async () => {
+                      await clearMasterHistory();
+                      setMasterHistory([]);
+                    }}
                     onResetDefaults={() => setSettings(DEFAULT_APP_SETTINGS)}
                   />
                 )}
@@ -2094,6 +2341,28 @@ export default function App() {
               </button>
             </div>
 
+            {currentTrack.lyrics && currentTrack.lyrics.length > 0 && (() => {
+              const sorted = [...currentTrack.lyrics].sort((a, b) => a.time - b.time);
+              let activeIdx = 0;
+              for (let i = 0; i < sorted.length; i++) {
+                if (sorted[i].time <= currentTime + 0.15) activeIdx = i;
+              }
+              const activeLine = sorted[activeIdx];
+              const nextLine = sorted[activeIdx + 1];
+              return (
+                <div className="nox-glass-subtle px-3.5 py-2.5 space-y-1 text-center">
+                  <p className="text-xs font-medium text-white leading-snug">
+                    {activeLine?.text}
+                  </p>
+                  {nextLine && (
+                    <p className="text-[11px] text-zinc-400 truncate">
+                      {nextLine.text}
+                    </p>
+                  )}
+                </div>
+              );
+            })()}
+
             <div className="space-y-2">
               <input
                 type="range"
@@ -2265,6 +2534,40 @@ export default function App() {
           setSettings((p) => ({ ...p, overlay: { ...p.overlay, backdropPreview } }))
         }
       />
+
+      {/* Desktop / Transition Notification Toast */}
+      {transitionToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed top-16 right-4 z-40 max-w-xs w-[calc(100vw-2rem)] sm:w-80 nox-glass-elevated px-3.5 py-2.5 flex items-center gap-3 shadow-2xl nox-view-enter"
+        >
+          <div
+            className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 border"
+            style={{
+              backgroundColor: 'rgba(var(--nox-accent-rgb), 0.16)',
+              borderColor: 'rgba(var(--nox-accent-rgb), 0.4)',
+            }}
+          >
+            {transitionToast.kind === 'track' ? (
+              <Music className="w-4 h-4" style={{ color: 'var(--nox-accent-secondary)' }} />
+            ) : (
+              <Sparkles className="w-4 h-4" style={{ color: 'var(--nox-accent-secondary)' }} />
+            )}
+          </div>
+          <div className="min-w-0 flex-1">
+            <p className="text-xs font-semibold text-white truncate">{transitionToast.title}</p>
+            <p className="text-[11px] text-zinc-400 truncate">{transitionToast.subtitle}</p>
+          </div>
+          <button
+            onClick={() => setTransitionToast(null)}
+            aria-label="Dismiss notification"
+            className="p-1 rounded-lg text-zinc-400 hover:text-white shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
     </div>
   );
 }

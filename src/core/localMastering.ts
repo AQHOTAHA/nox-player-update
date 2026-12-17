@@ -4,21 +4,14 @@ import {
   SignalAnalysisMetrics,
   Track,
 } from '../types/nox';
+import { interpolateBandGains } from './dspMath';
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
 }
 
 function interpolate10to20(g10: number[]): number[] {
-  const out: number[] = [];
-  for (let i = 0; i < 20; i++) {
-    const pos = (i / 19) * 9;
-    const lo = Math.floor(pos);
-    const hi = Math.min(9, lo + 1);
-    const t = pos - lo;
-    out.push(Number((g10[lo] * (1 - t) + g10[hi] * t).toFixed(1)));
-  }
-  return out;
+  return interpolateBandGains(g10, 10, 20);
 }
 
 /**

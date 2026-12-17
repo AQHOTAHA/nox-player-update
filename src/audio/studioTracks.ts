@@ -263,30 +263,36 @@ export async function renderStudioTrackBuffer(
   return offline.startRendering();
 }
 
-export function parseTrackMetadataFromFile(file: File): {
+export function parseTrackMetadataFromFile(file: Pick<File, 'name'> & { webkitRelativePath?: string }): {
   title: string;
   artist: string;
   album: string;
   format: string;
 } {
   const ext = file.name.split('.').pop()?.toUpperCase() || 'AUDIO';
-  const baseName = file.name.replace(/\.[^/.]+$/, '').replace(/_/g, ' ').trim();
+  const rawBase = file.name.replace(/\.[^/.]+$/, '').replace(/_/g, ' ').trim();
+  const cleanedBase = rawBase.replace(/^\d{1,3}\s*[-.]\s*/, '').trim() || rawBase;
+
+  const relPath = typeof file.webkitRelativePath === 'string' ? file.webkitRelativePath : '';
+  const pathParts = relPath.split('/').filter(Boolean);
+  const folderAlbum =
+    pathParts.length >= 2 ? pathParts[pathParts.length - 2].replace(/_/g, ' ').trim() : '';
 
   // Common "Artist - Title" filename parsing
-  const dashSplit = baseName.split(' - ');
+  const dashSplit = cleanedBase.split(' - ');
   if (dashSplit.length >= 2) {
     return {
-      artist: dashSplit[0].trim(),
-      title: dashSplit.slice(1).join(' - ').trim(),
-      album: 'Local Library',
+      artist: dashSplit[0].trim() || 'Local Artist',
+      title: dashSplit.slice(1).join(' - ').trim() || cleanedBase,
+      album: folderAlbum || 'Local Library',
       format: ext,
     };
   }
 
   return {
-    title: baseName || 'Untitled Track',
+    title: cleanedBase || 'Untitled Track',
     artist: 'Local Artist',
-    album: 'Imported Folder',
+    album: folderAlbum || 'Imported Folder',
     format: ext,
   };
 }

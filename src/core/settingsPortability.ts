@@ -3,13 +3,19 @@ import { sanitizeImportedThemeTokens, THEME_PRESETS } from '../data/themes';
 import {
   AdaptiveRule,
   AppSettings,
+  CustomAdaptiveProfile,
   EqPresetId,
   GamingProfileId,
+  MasterExportFormat,
+  OverlaySettings,
   PerformancePresetId,
   RepeatMode,
   SpatialMode,
   ThemeId,
+  VisualizerBackgroundStyle,
+  VisualizerColorPreset,
   VisualizerMode,
+  VisualizerQuality,
 } from '../types/nox';
 
 function clampNum(val: unknown, min: number, max: number, fallback: number): number {
@@ -62,6 +68,24 @@ const VALID_VIS_MODE: ReadonlySet<VisualizerMode> = new Set([
   'liquid_wave',
   'spectrum',
   'cinematic',
+  'frequency_tunnel',
+  'landscape_3d',
+]);
+const VALID_VIS_QUALITY: ReadonlySet<VisualizerQuality> = new Set(['low', 'balanced', 'ultra']);
+const VALID_VIS_COLOR: ReadonlySet<VisualizerColorPreset> = new Set([
+  'crimson',
+  'blood',
+  'ice',
+  'purple',
+  'emerald',
+  'monochrome',
+  'theme',
+  'custom',
+]);
+const VALID_VIS_BG: ReadonlySet<VisualizerBackgroundStyle> = new Set([
+  'pure_black',
+  'obsidian_vignette',
+  'ambient_aura',
 ]);
 const VALID_PERF: ReadonlySet<PerformancePresetId> = new Set([
   'quality',
@@ -69,6 +93,76 @@ const VALID_PERF: ReadonlySet<PerformancePresetId> = new Set([
   'performance',
   'gaming',
 ]);
+const VALID_EXPORT_FORMAT: ReadonlySet<MasterExportFormat> = new Set([
+  'wav_32f_384k',
+  'wav_24_192k',
+  'wav_16_48k',
+]);
+const VALID_BACKDROP_PREVIEW: ReadonlySet<OverlaySettings['backdropPreview']> = new Set([
+  'nox_workspace',
+  'vscode',
+  'after_effects',
+  'borderless_game',
+  'exclusive_game',
+]);
+const VALID_CUSTOM_PROFILE_CAT: ReadonlySet<CustomAdaptiveProfile['category']> = new Set([
+  'gaming',
+  'productivity',
+  'creative',
+  'custom',
+]);
+
+function sanitizeCustomProfiles(
+  raw: unknown,
+  fallback: CustomAdaptiveProfile[]
+): CustomAdaptiveProfile[] {
+  if (!Array.isArray(raw)) return fallback;
+  const out: CustomAdaptiveProfile[] = [];
+  for (const item of raw.slice(0, 24)) {
+    if (!item || typeof item !== 'object') continue;
+    const p = item as Partial<CustomAdaptiveProfile>;
+    if (typeof p.id !== 'string' || typeof p.name !== 'string' || !p.name.trim()) continue;
+    out.push({
+      id: p.id.trim().slice(0, 80),
+      name: p.name.trim().slice(0, 80),
+      category:
+        p.category && VALID_CUSTOM_PROFILE_CAT.has(p.category) ? p.category : 'custom',
+      description:
+        typeof p.description === 'string' ? p.description.trim().slice(0, 200) : '',
+      eqPreset:
+        p.eqPreset && p.eqPreset in EQ_PRESETS ? p.eqPreset : 'studio_neutral',
+      spatialMode:
+        p.spatialMode && VALID_SPATIAL.has(p.spatialMode) ? p.spatialMode : 'stereo_pure',
+      targetMaxVolume: clampNum(p.targetMaxVolume, 0.1, 1.0, 0.78),
+      bassPreserveCutDb: clampNum(p.bassPreserveCutDb, -12, 0, -2),
+      duckingSensitivity: clampNum(p.duckingSensitivity, 0.1, 1.0, 0.75),
+      performancePreset:
+        p.performancePreset && VALID_PERF.has(p.performancePreset)
+          ? p.performancePreset
+          : 'balanced',
+      createdAt:
+        typeof p.createdAt === 'number' && Number.isFinite(p.createdAt)
+          ? p.createdAt
+          : Date.now(),
+    });
+  }
+  return out;
+}
+
+function sanitizeWatchedFolders(raw: unknown, fallback: string[]): string[] {
+  if (!Array.isArray(raw)) return fallback;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim().slice(0, 260);
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= 32) break;
+  }
+  return out;
+}
 
 /**
  * Validates and sanitizes an imported JSON AppSettings configuration bundle so malformed or
@@ -83,7 +177,7 @@ export function sanitizeImportedAppSettings(
   }
 
   const raw = rawInput as Partial<AppSettings>;
-  if (!raw.eq && !raw.theme && !raw.adaptive && !raw.spatial) {
+  if (!raw.eq && !raw.theme && !raw.adaptive && !raw.spatial && !raw.visualizer) {
     throw new Error('JSON file does not match the NOX configuration format.');
   }
 
@@ -223,6 +317,33 @@ export function sanitizeImportedAppSettings(
           ? raw.spatial.headphoneOptimized
           : baseSettings.spatial.headphoneOptimized,
     },
+    aiMaster: {
+      ...baseSettings.aiMaster,
+      enabled:
+        typeof raw.aiMaster?.enabled === 'boolean'
+          ? raw.aiMaster.enabled
+          : baseSettings.aiMaster.enabled,
+      abBypass:
+        typeof raw.aiMaster?.abBypass === 'boolean'
+          ? raw.aiMaster.abBypass
+          : baseSettings.aiMaster.abBypass,
+      highFreqAirDb: clampNum(
+        raw.aiMaster?.highFreqAirDb,
+        0,
+        6,
+        baseSettings.aiMaster.highFreqAirDb
+      ),
+      harmonicExciterDrive: clampNum(
+        raw.aiMaster?.harmonicExciterDrive,
+        0,
+        0.9,
+        baseSettings.aiMaster.harmonicExciterDrive
+      ),
+      exportFormat:
+        raw.aiMaster?.exportFormat && VALID_EXPORT_FORMAT.has(raw.aiMaster.exportFormat)
+          ? raw.aiMaster.exportFormat
+          : baseSettings.aiMaster.exportFormat,
+    },
     adaptive: {
       ...baseSettings.adaptive,
       enabled:
@@ -240,6 +361,15 @@ export function sanitizeImportedAppSettings(
       minVolume: minVol,
       maxVolume: maxVol,
       activeProfileId,
+      activeCustomProfileId:
+        typeof raw.adaptive?.activeCustomProfileId === 'string' &&
+        raw.adaptive.activeCustomProfileId.trim()
+          ? raw.adaptive.activeCustomProfileId.trim().slice(0, 80)
+          : null,
+      customProfiles: sanitizeCustomProfiles(
+        raw.adaptive?.customProfiles,
+        baseSettings.adaptive.customProfiles
+      ),
       preserveEnvironmentalAudio:
         typeof raw.adaptive?.preserveEnvironmentalAudio === 'boolean'
           ? raw.adaptive.preserveEnvironmentalAudio
@@ -274,11 +404,32 @@ export function sanitizeImportedAppSettings(
       autoHideSeconds: Math.round(
         clampNum(raw.overlay?.autoHideSeconds, 0, 30, baseSettings.overlay.autoHideSeconds)
       ),
+      backdropPreview:
+        raw.overlay?.backdropPreview && VALID_BACKDROP_PREVIEW.has(raw.overlay.backdropPreview)
+          ? raw.overlay.backdropPreview
+          : baseSettings.overlay.backdropPreview,
     },
     visualizerMode: visMode,
     visualizer: {
       ...baseSettings.visualizer,
       mode: visMode,
+      quality:
+        raw.visualizer?.quality && VALID_VIS_QUALITY.has(raw.visualizer.quality)
+          ? raw.visualizer.quality
+          : baseSettings.visualizer.quality,
+      colorPreset:
+        raw.visualizer?.colorPreset && VALID_VIS_COLOR.has(raw.visualizer.colorPreset)
+          ? raw.visualizer.colorPreset
+          : baseSettings.visualizer.colorPreset,
+      customColor:
+        typeof raw.visualizer?.customColor === 'string' &&
+        /^#[0-9a-fA-F]{6}$/.test(raw.visualizer.customColor.trim())
+          ? raw.visualizer.customColor.trim()
+          : baseSettings.visualizer.customColor,
+      backgroundStyle:
+        raw.visualizer?.backgroundStyle && VALID_VIS_BG.has(raw.visualizer.backgroundStyle)
+          ? raw.visualizer.backgroundStyle
+          : baseSettings.visualizer.backgroundStyle,
       sensitivity: clampNum(
         raw.visualizer?.sensitivity,
         0.4,
@@ -315,6 +466,20 @@ export function sanitizeImportedAppSettings(
           ? raw.performance.ambientArtworkLighting
           : baseSettings.performance.ambientArtworkLighting,
     },
+    library: {
+      watchedFolders: sanitizeWatchedFolders(
+        raw.library?.watchedFolders,
+        baseSettings.library.watchedFolders
+      ),
+      autoScanOnStart:
+        typeof raw.library?.autoScanOnStart === 'boolean'
+          ? raw.library.autoScanOnStart
+          : baseSettings.library.autoScanOnStart,
+      preserveOriginalFiles:
+        typeof raw.library?.preserveOriginalFiles === 'boolean'
+          ? raw.library.preserveOriginalFiles
+          : baseSettings.library.preserveOriginalFiles,
+    },
     privacy: {
       ...baseSettings.privacy,
       localProcessingOnly:
@@ -349,5 +514,9 @@ export function sanitizeImportedAppSettings(
           ? raw.startup.desktopNotifications
           : baseSettings.startup.desktopNotifications,
     },
+    shortcutOverlay:
+      typeof raw.shortcutOverlay === 'string' && raw.shortcutOverlay.trim()
+        ? raw.shortcutOverlay.trim().slice(0, 40)
+        : baseSettings.shortcutOverlay,
   };
 }

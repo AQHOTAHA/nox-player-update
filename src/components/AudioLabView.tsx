@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { RotateCcw, ShieldCheck } from 'lucide-react';
+import { noxEngine } from '../audio/NoxAudioEngine';
+import { computeEqResponseDb, sampleEqResponseCurve } from '../core/dspMath';
 import { EQ_FREQUENCIES_10, EQ_FREQUENCIES_20, EQ_PRESETS } from '../data/presets';
 import { hexToRgbTuple } from '../data/themes';
 import { AudioMetrics, EqBandCount, EqPresetId, EqSettings, ThemeTokens } from '../types/nox';
@@ -55,42 +57,50 @@ export function AudioLabView({
     const h = rect.height;
     ctx.clearRect(0, 0, w, h);
 
-    // Subtle dB reference gridlines
+    // Subtle dB reference gridlines + labels
     ctx.strokeStyle = `rgba(${accentRgb}, 0.2)`;
     ctx.lineWidth = 1;
+    ctx.font = '10px ui-monospace, SFMono-Regular, monospace';
+    ctx.fillStyle = 'rgba(161, 161, 170, 0.55)';
     [-12, -6, 0, 6, 12].forEach((db) => {
       const y = h / 2 - (db / 14) * (h / 2);
       ctx.beginPath();
       ctx.moveTo(0, y);
       ctx.lineTo(w, y);
       ctx.stroke();
+      if (db === 12 || db === 0 || db === -12) {
+        ctx.fillText(`${db > 0 ? '+' : ''}${db}`, 4, db === 12 ? y + 10 : y - 3);
+      }
     });
 
-    // Compute smooth curve through bands + bass/treble shelves
-    const pts = freqs.map((hz, i) => {
-      const logX = (Math.log10(hz) - Math.log10(25)) / (Math.log10(18000) - Math.log10(25));
-      const shelfAdd =
-        (hz <= 125 ? eq.bassBoostDb * (1 - hz / 180) : 0) +
-        (hz >= 8000 ? eq.trebleDb * ((hz - 6000) / 10000) : 0);
-      const totalDb = eq.enabled ? Math.max(-13, Math.min(13, gains[i] + shelfAdd)) : 0;
-      return {
-        x: logX * w,
-        y: h / 2 - (totalDb / 14) * (h / 2),
-      };
-    });
+    const sampleRate = noxEngine.getContextSampleRate();
+    const minFreq = 25;
+    const maxFreq = 18000;
+    const mapDbToY = (db: number) => h / 2 - (Math.max(-13.5, Math.min(13.5, db)) / 14) * (h / 2);
+
+    // Optional preamp headroom reference indicator
+    if (eq.enabled && Math.abs(eq.preampDb) > 0.1) {
+      const py = mapDbToY(eq.preampDb);
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = `rgba(${secRgb}, 0.45)`;
+      ctx.beginPath();
+      ctx.moveTo(0, py);
+      ctx.lineTo(w, py);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Exact RBJ Biquad composite magnitude response (Shelves + Peaking bank)
+    const curvePts = sampleEqResponseCurve(160, minFreq, maxFreq, sampleRate, eq, false);
 
     ctx.beginPath();
-    ctx.moveTo(0, pts[0].y);
-    for (let i = 0; i < pts.length; i++) {
-      if (i === 0) ctx.lineTo(pts[0].x, pts[0].y);
-      else {
-        const prev = pts[i - 1];
-        const curr = pts[i];
-        const cx = (prev.x + curr.x) / 2;
-        ctx.bezierCurveTo(cx, prev.y, cx, curr.y, curr.x, curr.y);
-      }
-    }
-    ctx.lineTo(w, pts[pts.length - 1].y);
+    curvePts.forEach((pt, idx) => {
+      const x = pt.normX * w;
+      const y = mapDbToY(pt.db);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
 
     const strokeGrad = ctx.createLinearGradient(0, 0, w, 0);
     strokeGrad.addColorStop(0, `rgb(${accentRgb})`);
@@ -111,10 +121,13 @@ export function AudioLabView({
     ctx.fillStyle = eq.enabled ? fillGrad : `rgba(${accentRgb}, 0.05)`;
     ctx.fill();
 
-    // Band nodes
-    pts.forEach((p) => {
+    // Center-frequency control nodes plotted at exact composite response height
+    freqs.forEach((hz) => {
+      const normX = (Math.log10(hz) - Math.log10(minFreq)) / (Math.log10(maxFreq) - Math.log10(minFreq));
+      const x = normX * w;
+      const y = mapDbToY(computeEqResponseDb(hz, sampleRate, eq, false));
       ctx.beginPath();
-      ctx.arc(p.x, p.y, 3.2, 0, Math.PI * 2);
+      ctx.arc(x, y, 3.0, 0, Math.PI * 2);
       ctx.fillStyle = eq.enabled ? `rgb(${secRgb})` : 'rgba(161,161,170,0.35)';
       ctx.fill();
     });
@@ -441,10 +454,30 @@ export function AudioLabView({
             />
           </div>
 
+          <div className="pt-2 border-t border-white/10 space-y-1.5">
+            <div className="flex justify-between text-xs">
+              <span className="text-zinc-400">Live Gain Reduction</span>
+              <span className="font-mono" style={{ color: 'var(--nox-accent-secondary)' }}>
+                {metrics.compressorReductionDb.toFixed(1)} dB
+              </span>
+            </div>
+            <div className="h-1.5 rounded-full bg-black/70 border border-white/10 overflow-hidden">
+              <div
+                className="h-full transition-all duration-100"
+                style={{
+                  width: `${Math.min(100, Math.abs(metrics.compressorReductionDb) * 6.5)}%`,
+                  backgroundColor: 'var(--nox-accent-secondary)',
+                }}
+              />
+            </div>
+          </div>
+
           <div className="pt-2 border-t border-white/10 flex items-center justify-between">
             <div>
               <p className="text-xs font-medium text-white">Safety Brickwall Limiter</p>
-              <p className="text-[11px] text-zinc-400">Prevents digital clipping above -0.4 dBFS</p>
+              <p className="text-[11px] text-zinc-400">
+                {metrics.isClippingProtected ? 'Active limiting peaks above -0.4 dBFS' : 'Prevents digital clipping above -0.4 dBFS'}
+              </p>
             </div>
             <button
               onClick={() => onUpdateEq({ limiterEnabled: !eq.limiterEnabled })}
@@ -480,14 +513,18 @@ export function AudioLabView({
             />
           </div>
 
-          <div className="flex items-center justify-between py-2 border-t border-white/10">
+          <div className="flex items-center justify-between py-2 border-t border-white/10 gap-3">
             <div>
               <p className="text-xs font-medium text-white">Loudness Normalization</p>
-              <p className="text-[11px] text-zinc-400">Applies ReplayGain tag trim when present</p>
+              <p className="text-[11px] text-zinc-400">
+                {eq.loudnessNormalization
+                  ? `Active trim: ${metrics.appliedNormalizationDb >= 0 ? '+' : ''}${metrics.appliedNormalizationDb.toFixed(1)} dB (-14 dBFS / ReplayGain)`
+                  : 'ReplayGain tags + integrated -14 dBFS RMS leveling'}
+              </p>
             </div>
             <button
               onClick={() => onUpdateEq({ loudnessNormalization: !eq.loudnessNormalization })}
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors shrink-0 ${
                 eq.loudnessNormalization
                   ? 'nox-active-surface text-white'
                   : 'border-white/15 text-zinc-400'
@@ -497,10 +534,10 @@ export function AudioLabView({
             </button>
           </div>
 
-          <div className="flex items-center justify-between py-2 border-t border-white/10">
+          <div className="flex items-center justify-between py-2 border-t border-white/10 gap-3">
             <div>
               <p className="text-xs font-medium text-white">Gapless Playback</p>
-              <p className="text-[11px] text-zinc-400">Eliminates silence between sequential buffers</p>
+              <p className="text-[11px] text-zinc-400">Pre-decodes queued track buffers seamlessly</p>
             </div>
             <button
               onClick={() => onUpdateEq({ gaplessPlayback: !eq.gaplessPlayback })}

@@ -1,4 +1,6 @@
 export type NoxCoreEvent =
+  | { type: 'playback:track'; trackId: string; title: string; artist: string }
+  | { type: 'adaptive:profile'; profileName: string }
   | { type: 'track:replaced'; trackId: string; sampleRate: number; bitsPerSample: 16 | 24 | 32 }
   | { type: 'track:restored'; trackId: string }
   | { type: 'ai:mastered'; trackId: string; replacedInLibrary: boolean; replacedDiskFile: boolean }

@@ -1,9 +1,10 @@
 import { ChangeEvent, useEffect, useRef, useState } from 'react';
-import { Download, Palette, RefreshCw, RotateCcw, Trash2, Upload } from 'lucide-react';
+import { Download, HardDrive, Palette, RefreshCw, RotateCcw, Trash2, Upload } from 'lucide-react';
 import { AudioDeviceOption, noxEngine } from '../audio/NoxAudioEngine';
 import { isTauriRuntime, listNativeWasapiEndpoints } from '../core/desktopBridge';
 import { GAMING_PROFILES } from '../data/presets';
 import { THEME_PRESETS } from '../data/themes';
+import { getNoxStorageSummary, NoxStorageSummary } from '../db/noxDb';
 import { AppSettings, GamingProfileId, NavSection, ThemeId } from '../types/nox';
 
 interface SettingsViewProps {
@@ -14,6 +15,7 @@ interface SettingsViewProps {
   onSelectProfile?: (profileId: GamingProfileId) => void;
   onImportSettings?: (rawJson: unknown) => AppSettings;
   onClearPlaybackHistory?: () => Promise<void>;
+  onClearMasterHistory?: () => Promise<void>;
   onResetDefaults: () => void;
 }
 
@@ -35,6 +37,7 @@ export function SettingsView({
   onSelectProfile,
   onImportSettings,
   onClearPlaybackHistory,
+  onClearMasterHistory,
   onResetDefaults,
 }: SettingsViewProps) {
   const [tab, setTab] = useState<SettingsTab>('appearance');
@@ -44,7 +47,26 @@ export function SettingsView({
   const [deviceStatus, setDeviceStatus] = useState<string>('');
   const [configNotice, setConfigNotice] = useState<string | null>(null);
   const [newFolder, setNewFolder] = useState('');
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [storageSummary, setStorageSummary] = useState<NoxStorageSummary | null>(null);
+  const [loadingStorage, setLoadingStorage] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  const refreshStorageSummary = async () => {
+    setLoadingStorage(true);
+    try {
+      const summary = await getNoxStorageSummary();
+      setStorageSummary(summary);
+    } finally {
+      setLoadingStorage(false);
+    }
+  };
+
+  useEffect(() => {
+    if (tab === 'privacy') {
+      void refreshStorageSummary();
+    }
+  }, [tab]);
 
   const handleExportSettingsJson = () => {
     const blob = new Blob([JSON.stringify(settings, null, 2)], { type: 'application/json' });
@@ -152,13 +174,34 @@ export function SettingsView({
             <Download className="w-3.5 h-3.5" style={{ color: 'var(--nox-accent-secondary)' }} />
             <span>Export Config</span>
           </button>
-          <button
-            onClick={onResetDefaults}
-            className="px-4 py-2 rounded-xl nox-glass-subtle text-xs font-medium text-zinc-100 flex items-center gap-2 whitespace-nowrap shrink-0"
-          >
-            <RotateCcw className="w-3.5 h-3.5" style={{ color: 'var(--nox-accent-secondary)' }} />
-            <span>Reset Defaults</span>
-          </button>
+          {confirmReset ? (
+            <div className="flex items-center gap-1.5">
+              <button
+                onClick={() => {
+                  onResetDefaults();
+                  setConfirmReset(false);
+                  setConfigNotice('Restored default NOX workspace, DSP, and adaptive settings.');
+                }}
+                className="px-3 py-2 rounded-xl nox-accent-btn text-xs font-medium text-white whitespace-nowrap shrink-0"
+              >
+                Confirm Reset
+              </button>
+              <button
+                onClick={() => setConfirmReset(false)}
+                className="px-3 py-2 rounded-xl nox-glass-subtle text-xs font-medium text-zinc-300 hover:text-white whitespace-nowrap shrink-0"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <button
+              onClick={() => setConfirmReset(true)}
+              className="px-4 py-2 rounded-xl nox-glass-subtle text-xs font-medium text-zinc-100 flex items-center gap-2 whitespace-nowrap shrink-0"
+            >
+              <RotateCcw className="w-3.5 h-3.5" style={{ color: 'var(--nox-accent-secondary)' }} />
+              <span>Reset Defaults</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -619,14 +662,18 @@ export function SettingsView({
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
-                    if (!newFolder.trim()) return;
-                    onUpdateSettings((prev) => ({
-                      ...prev,
-                      library: {
-                        ...prev.library,
-                        watchedFolders: [...prev.library.watchedFolders, newFolder.trim()],
-                      },
-                    }));
+                    const cleaned = newFolder.trim();
+                    if (!cleaned) return;
+                    onUpdateSettings((prev) => {
+                      if (prev.library.watchedFolders.includes(cleaned)) return prev;
+                      return {
+                        ...prev,
+                        library: {
+                          ...prev.library,
+                          watchedFolders: [...prev.library.watchedFolders, cleaned],
+                        },
+                      };
+                    });
                     setNewFolder('');
                   }}
                   className="flex gap-2"
@@ -641,11 +688,67 @@ export function SettingsView({
                   />
                   <button
                     type="submit"
-                    className="px-4 py-2 rounded-xl nox-accent-btn text-xs font-medium text-white"
+                    className="px-4 py-2 rounded-xl nox-accent-btn text-xs font-medium text-white whitespace-nowrap shrink-0"
                   >
                     Add Path
                   </button>
                 </form>
+
+                <div className="space-y-3 pt-3 border-t border-white/10">
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <p className="text-sm font-medium text-white">Non-Destructive File Protection</p>
+                      <p className="text-xs text-zinc-400">
+                        Automatically snapshot unmastered source buffers into IndexedDB backups before library replacements
+                      </p>
+                    </div>
+                    <button
+                      onClick={() =>
+                        onUpdateSettings((prev) => ({
+                          ...prev,
+                          library: {
+                            ...prev.library,
+                            preserveOriginalFiles: !prev.library.preserveOriginalFiles,
+                          },
+                        }))
+                      }
+                      className={`px-3.5 py-1.5 rounded-lg text-xs font-medium border transition-colors shrink-0 ${
+                        settings.library.preserveOriginalFiles
+                          ? 'nox-active-surface text-white'
+                          : 'border-white/15 text-zinc-400'
+                      }`}
+                    >
+                      {settings.library.preserveOriginalFiles ? 'Protected' : 'Off'}
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <p className="text-sm font-medium text-white">Auto-Scan Watched Folders on Launch</p>
+                      <p className="text-xs text-zinc-400">
+                        Indexes configured Windows desktop folders automatically on Tauri startup
+                      </p>
+                    </div>
+                    <button
+                      onClick={() =>
+                        onUpdateSettings((prev) => ({
+                          ...prev,
+                          library: {
+                            ...prev.library,
+                            autoScanOnStart: !prev.library.autoScanOnStart,
+                          },
+                        }))
+                      }
+                      className={`px-3.5 py-1.5 rounded-lg text-xs font-medium border transition-colors shrink-0 ${
+                        settings.library.autoScanOnStart
+                          ? 'nox-active-surface text-white'
+                          : 'border-white/15 text-zinc-400'
+                      }`}
+                    >
+                      {settings.library.autoScanOnStart ? 'Enabled' : 'Disabled'}
+                    </button>
+                  </div>
+                </div>
               </div>
             </div>
           )}
@@ -747,6 +850,107 @@ export function SettingsView({
                   </button>
                 </div>
               )}
+
+              {/* IndexedDB & Local Storage Audit */}
+              <div className="pt-4 border-t border-white/10 space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <HardDrive className="w-4 h-4" style={{ color: 'var(--nox-accent-secondary)' }} />
+                    <div>
+                      <p className="text-sm font-medium text-white">Local IndexedDB &amp; Quota Audit</p>
+                      <p className="text-xs text-zinc-400">
+                        Live on-device record counts and PCM blob footprint stored in browser IndexedDB
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => void refreshStorageSummary()}
+                    disabled={loadingStorage}
+                    className="px-3 py-1.5 rounded-lg nox-glass-subtle text-xs text-zinc-100 flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${loadingStorage ? 'animate-spin' : ''}`}
+                      style={{ color: 'var(--nox-accent-secondary)' }}
+                    />
+                    <span>Refresh</span>
+                  </button>
+                </div>
+
+                {storageSummary && (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                    <div className="p-3 rounded-xl bg-black/55 border border-white/10">
+                      <p className="text-[11px] text-zinc-400">Saved Tracks / Playlists</p>
+                      <p className="text-sm font-mono text-white mt-0.5">
+                        {storageSummary.trackCount} / {storageSummary.playlistCount}
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-black/55 border border-white/10">
+                      <p className="text-[11px] text-zinc-400">Audio Blobs ({storageSummary.audioBlobCount})</p>
+                      <p className="text-sm font-mono text-white mt-0.5">
+                        {(storageSummary.audioBytes / (1024 * 1024)).toFixed(2)} MB
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-black/55 border border-white/10">
+                      <p className="text-[11px] text-zinc-400">Original Backups ({storageSummary.backupCount})</p>
+                      <p className="text-sm font-mono text-white mt-0.5">
+                        {(storageSummary.backupBytes / (1024 * 1024)).toFixed(2)} MB
+                      </p>
+                    </div>
+                    <div className="p-3 rounded-xl bg-black/55 border border-white/10">
+                      <p className="text-[11px] text-zinc-400">AI Master Logs</p>
+                      <p className="text-sm font-mono text-white mt-0.5">
+                        {storageSummary.masterHistoryCount} entries
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                {storageSummary?.browserQuotaBytes && storageSummary.browserUsageBytes !== null && (
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[11px] font-mono text-zinc-400">
+                      <span>Browser Origin Storage Used</span>
+                      <span style={{ color: 'var(--nox-accent-secondary)' }}>
+                        {(storageSummary.browserUsageBytes / (1024 * 1024)).toFixed(1)} MB /{' '}
+                        {(storageSummary.browserQuotaBytes / (1024 * 1024 * 1024)).toFixed(1)} GB
+                      </span>
+                    </div>
+                    <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                      <div
+                        className="h-full rounded-full"
+                        style={{
+                          width: `${Math.min(
+                            100,
+                            Math.max(
+                              1,
+                              (storageSummary.browserUsageBytes / storageSummary.browserQuotaBytes) * 100
+                            )
+                          )}%`,
+                          backgroundColor: 'var(--nox-accent-secondary)',
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {onClearMasterHistory && (storageSummary?.masterHistoryCount ?? 0) > 0 && (
+                  <div className="flex items-center justify-between pt-1">
+                    <span className="text-xs text-zinc-400">
+                      Remove archived 32-bit AI mastering blueprints without altering library audio
+                    </span>
+                    <button
+                      onClick={async () => {
+                        await onClearMasterHistory();
+                        await refreshStorageSummary();
+                        setConfigNotice('Cleared AI Mastering history log from IndexedDB.');
+                      }}
+                      className="px-3 py-1.5 rounded-lg nox-glass-subtle text-xs text-zinc-200 hover:text-white flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" style={{ color: 'var(--nox-accent-secondary)' }} />
+                      <span>Clear Mastering Log</span>
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>

@@ -1,3 +1,4 @@
+import { computeNormalizationDb, computeSpectralBandsPct } from '../core/dspMath';
 import { EQ_FREQUENCIES_10, EQ_FREQUENCIES_20 } from '../data/presets';
 import { loadTrackBlob } from '../db/noxDb';
 import { AppSettings, MasterExportFormat, SignalAnalysisMetrics, Track } from '../types/nox';
@@ -15,9 +16,11 @@ export function analyzeAudioBuffer(buffer: AudioBuffer): SignalAnalysisMetrics {
   let sumSq = 0;
   let clippedSamples = 0;
   const totalSamples = Math.max(1, numChannels * length);
+  const channels: Float32Array[] = [];
 
   for (let ch = 0; ch < numChannels; ch++) {
     const data = buffer.getChannelData(ch);
+    channels.push(data);
     for (let i = 0; i < length; i++) {
       const s = data[i];
       const abs = Math.abs(s);
@@ -31,6 +34,7 @@ export function analyzeAudioBuffer(buffer: AudioBuffer): SignalAnalysisMetrics {
   const peakDb = peak > 1e-6 ? Number((20 * Math.log10(peak)).toFixed(2)) : -72;
   const rmsDb = rms > 1e-6 ? Number((20 * Math.log10(rms)).toFixed(2)) : -72;
   const crestDb = Number(Math.max(0, peakDb - rmsDb).toFixed(2));
+  const spectral = computeSpectralBandsPct(channels, buffer.sampleRate);
 
   return {
     peakDb,
@@ -39,6 +43,7 @@ export function analyzeAudioBuffer(buffer: AudioBuffer): SignalAnalysisMetrics {
     clippedSamples,
     sampleRate: buffer.sampleRate,
     duration: Number(buffer.duration.toFixed(2)),
+    ...spectral,
   };
 }
 
@@ -317,7 +322,10 @@ export async function renderMasteredTrackResult(
   limiter.release.value = 0.05;
 
   const normGain = offline.createGain();
-  normGain.gain.value = settings.eq.loudnessNormalization ? dbToGain(track.replayGainDb ?? 0) : 1.0;
+  const normDb = settings.eq.loudnessNormalization
+    ? computeNormalizationDb(preAnalysis.rmsDb, track.replayGainDb ?? 0)
+    : 0;
+  normGain.gain.value = dbToGain(normDb);
 
   tail.connect(airShelf);
   airShelf.connect(exciterDry);

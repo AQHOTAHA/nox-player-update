@@ -13,6 +13,7 @@ import {
 import {
   clampDarkBackgroundHex,
   FONT_PRESET_MAP,
+  getReadableAccentHex,
   hexToRgbTuple,
   sanitizeImportedThemeTokens,
   THEME_PRESETS,
@@ -65,6 +66,28 @@ export function ThemeStudioView({
   const tokens = theme.customTokens;
   const blurValue = tokens.blurIntensity ?? 24;
   const activeFontPreset: FontPresetId = tokens.fontPreset || 'studio_sans';
+  const fontSpec = FONT_PRESET_MAP[activeFontPreset];
+
+  const isCustomized =
+    tokens.primaryAccent.toLowerCase() !== activePreset.tokens.primaryAccent.toLowerCase() ||
+    tokens.secondaryAccent.toLowerCase() !== activePreset.tokens.secondaryAccent.toLowerCase() ||
+    tokens.surfaceTint.toLowerCase() !== activePreset.tokens.surfaceTint.toLowerCase() ||
+    clampDarkBackgroundHex(tokens.bgColor) !== activePreset.tokens.bgColor.toLowerCase() ||
+    Math.abs(tokens.glassOpacity - activePreset.tokens.glassOpacity) > 0.005 ||
+    Math.abs(blurValue - (activePreset.tokens.blurIntensity ?? 24)) > 0.5 ||
+    Math.abs(tokens.borderIntensity - activePreset.tokens.borderIntensity) > 0.005 ||
+    Math.abs(tokens.glowIntensity - activePreset.tokens.glowIntensity) > 0.005 ||
+    tokens.cornerRadius !== activePreset.tokens.cornerRadius ||
+    Math.abs(tokens.animationIntensity - activePreset.tokens.animationIntensity) > 0.005 ||
+    activeFontPreset !== activePreset.tokens.fontPreset ||
+    tokens.bloodDripsEnabled !== activePreset.tokens.bloodDripsEnabled;
+
+  const previewPrimaryRgb = hexToRgbTuple(tokens.primaryAccent, '158, 11, 20');
+  const previewSecondaryRgb = hexToRgbTuple(tokens.secondaryAccent, '220, 38, 38');
+  const previewTintRgb = hexToRgbTuple(tokens.surfaceTint, '74, 4, 8');
+  const previewBg = clampDarkBackgroundHex(tokens.bgColor);
+  const previewBgRgb = hexToRgbTuple(previewBg, '0, 0, 0');
+  const previewReadableAccent = getReadableAccentHex(tokens.secondaryAccent);
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
@@ -133,6 +156,11 @@ export function ThemeStudioView({
             >
               {activePreset.number} · {activePreset.name}
             </span>
+            {isCustomized && (
+              <span className="px-2 py-0.5 rounded-md text-[10px] font-mono uppercase tracking-wider border border-white/15 bg-white/5 text-zinc-200">
+                Customized
+              </span>
+            )}
           </div>
           <p className="text-sm text-zinc-400 mt-1">
             Switch between 8 curated acoustic atmospheres or customize colors, Liquid Glass blur, typography, and portable JSON themes
@@ -319,6 +347,89 @@ export function ThemeStudioView({
             </span>
           </div>
 
+          {/* Live Interactive Surface Preview */}
+          <div
+            aria-label="Live theme surface preview"
+            className="relative overflow-hidden p-4 transition-all"
+            style={{
+              backgroundColor: previewBg,
+              borderRadius: `${tokens.cornerRadius}px`,
+              border: `1px solid rgba(${previewPrimaryRgb}, ${Math.max(0.28, tokens.borderIntensity)})`,
+              boxShadow: `inset 0 0 42px -14px rgba(${previewPrimaryRgb}, ${tokens.glowIntensity * 0.72})`,
+              fontFamily: fontSpec.body,
+            }}
+          >
+            <div
+              className="relative p-3.5 flex flex-wrap items-center justify-between gap-4"
+              style={{
+                borderRadius: `${Math.max(6, tokens.cornerRadius - 3)}px`,
+                background: `linear-gradient(160deg, rgba(${previewTintRgb}, ${
+                  tokens.glassOpacity * 0.88
+                }) 0%, rgba(${previewBgRgb}, 0.92) 100%)`,
+                backdropFilter: `blur(${blurValue}px) saturate(145%)`,
+                WebkitBackdropFilter: `blur(${blurValue}px) saturate(145%)`,
+                border: `1px solid rgba(${previewSecondaryRgb}, ${tokens.borderIntensity * 0.75})`,
+                boxShadow: `inset 0 1px 0 rgba(${previewSecondaryRgb}, ${
+                  tokens.glowIntensity * 0.35
+                }), 0 12px 30px -12px rgba(${previewPrimaryRgb}, ${tokens.glowIntensity * 0.75})`,
+              }}
+            >
+              <div className="space-y-1 min-w-0">
+                <div className="flex items-center gap-2">
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{
+                      backgroundColor: previewReadableAccent,
+                      boxShadow: `0 0 10px rgba(${previewSecondaryRgb}, 0.85)`,
+                    }}
+                  />
+                  <span
+                    className="text-[10px] font-mono uppercase tracking-wider"
+                    style={{ color: previewReadableAccent }}
+                  >
+                    Live Surface Preview · {fontSpec.label}
+                  </span>
+                </div>
+                <p
+                  className="text-sm font-semibold text-white truncate"
+                  style={{ fontFamily: fontSpec.display }}
+                >
+                  NOX Liquid Glass Environment
+                </p>
+                <p className="text-[11px] text-zinc-400">
+                  {Math.round(tokens.glassOpacity * 100)}% glass · {blurValue}px blur ·{' '}
+                  {tokens.cornerRadius}px radius · Drip Edge {tokens.bloodDripsEnabled ? 'On' : 'Off'}
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2.5 shrink-0">
+                <span
+                  className="px-2.5 py-1 text-[11px] font-mono border text-zinc-100"
+                  style={{
+                    borderRadius: `${Math.max(6, Math.round(tokens.cornerRadius * 0.65))}px`,
+                    background: `rgba(${previewTintRgb}, 0.45)`,
+                    borderColor: `rgba(${previewSecondaryRgb}, ${tokens.borderIntensity})`,
+                  }}
+                >
+                  {previewBg}
+                </span>
+                <span
+                  className="px-3 py-1.5 text-xs font-medium text-white border"
+                  style={{
+                    borderRadius: `${Math.max(6, Math.round(tokens.cornerRadius * 0.7))}px`,
+                    background: `linear-gradient(180deg, rgba(${previewPrimaryRgb}, 0.96) 0%, rgba(${previewTintRgb}, 0.98) 100%)`,
+                    borderColor: `rgba(${previewSecondaryRgb}, 0.52)`,
+                    boxShadow: `0 8px 20px -6px rgba(${previewPrimaryRgb}, ${
+                      tokens.glowIntensity * 0.9
+                    })`,
+                  }}
+                >
+                  Accent Control
+                </span>
+              </div>
+            </div>
+          </div>
+
           {/* Color Pickers */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
             {(
@@ -480,7 +591,7 @@ export function ThemeStudioView({
                     : 'border-white/15 text-zinc-400 hover:text-white'
                 }`}
               >
-                Crimson Drip Edge: {tokens.bloodDripsEnabled ? 'Enabled' : 'Off'}
+                Atmospheric Drip Edge: {tokens.bloodDripsEnabled ? 'Enabled' : 'Off'}
               </button>
             </div>
 
@@ -555,38 +666,66 @@ export function ThemeStudioView({
                 </div>
               ) : (
                 <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
-                  {theme.savedCustomThemes.map((saved) => (
-                    <div
-                      key={saved.id}
-                      className="flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-black/60 border border-white/10"
-                    >
-                      <button
-                        onClick={() => onApplySavedTheme(saved)}
-                        className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
+                  {theme.savedCustomThemes.map((saved) => {
+                    const isApplied =
+                      saved.tokens.primaryAccent.toLowerCase() === tokens.primaryAccent.toLowerCase() &&
+                      saved.tokens.secondaryAccent.toLowerCase() === tokens.secondaryAccent.toLowerCase() &&
+                      clampDarkBackgroundHex(saved.tokens.bgColor) === previewBg &&
+                      saved.tokens.cornerRadius === tokens.cornerRadius &&
+                      (saved.tokens.blurIntensity ?? 24) === blurValue &&
+                      (saved.tokens.fontPreset || 'studio_sans') === activeFontPreset;
+
+                    return (
+                      <div
+                        key={saved.id}
+                        className={`flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl border transition-colors ${
+                          isApplied
+                            ? 'nox-active-surface'
+                            : 'bg-black/60 border-white/10 hover:border-white/20'
+                        }`}
                       >
-                        <span
-                          className="w-3.5 h-3.5 rounded-full shrink-0 border border-white/25"
-                          style={{
-                            background: `linear-gradient(135deg, ${saved.tokens.primaryAccent}, ${saved.tokens.secondaryAccent})`,
-                          }}
-                        />
-                        <div className="min-w-0">
-                          <p className="text-xs font-medium text-white truncate">{saved.name}</p>
-                          <p className="text-[10px] font-mono text-zinc-400">
-                            {THEME_PRESETS[saved.baseThemeId]?.name || 'Custom'} ·{' '}
-                            {saved.tokens.blurIntensity ?? 24}px blur · {saved.tokens.cornerRadius}px
-                          </p>
-                        </div>
-                      </button>
-                      <button
-                        onClick={() => onDeleteSavedTheme(saved.id)}
-                        aria-label={`Delete ${saved.name}`}
-                        className="p-1.5 rounded-lg text-zinc-500 hover:text-white hover:bg-white/5"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ))}
+                        <button
+                          onClick={() => onApplySavedTheme(saved)}
+                          className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
+                        >
+                          <span
+                            className="w-3.5 h-3.5 rounded-full shrink-0 border border-white/25"
+                            style={{
+                              background: `linear-gradient(135deg, ${saved.tokens.primaryAccent}, ${saved.tokens.secondaryAccent})`,
+                            }}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2">
+                              <p className="text-xs font-medium text-white truncate">{saved.name}</p>
+                              {isApplied && (
+                                <span
+                                  className="text-[9px] font-mono uppercase px-1.5 py-0.5 rounded border shrink-0"
+                                  style={{
+                                    color: 'var(--nox-accent-secondary)',
+                                    borderColor: 'rgba(var(--nox-secondary-rgb), 0.45)',
+                                    backgroundColor: 'rgba(var(--nox-accent-rgb), 0.2)',
+                                  }}
+                                >
+                                  Applied
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[10px] font-mono text-zinc-400">
+                              {THEME_PRESETS[saved.baseThemeId]?.name || 'Custom'} ·{' '}
+                              {saved.tokens.blurIntensity ?? 24}px blur · {saved.tokens.cornerRadius}px
+                            </p>
+                          </div>
+                        </button>
+                        <button
+                          onClick={() => onDeleteSavedTheme(saved.id)}
+                          aria-label={`Delete ${saved.name}`}
+                          className="p-1.5 rounded-lg text-zinc-500 hover:text-white hover:bg-white/5"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>

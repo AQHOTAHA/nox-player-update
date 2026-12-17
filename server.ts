@@ -43,16 +43,26 @@ function normalizeBandArray(arr: unknown, targetLen: number): number[] {
   return out;
 }
 
+const EQ_FREQS_10 = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+const EQ_FREQS_20 = [
+  31, 45, 62, 90, 125, 175, 250, 350, 500, 700,
+  1000, 1400, 2000, 2800, 4000, 5600, 8000, 11200, 14000, 16000,
+];
+
 function interpolate10to20(g10: number[]): number[] {
-  const out: number[] = [];
-  for (let i = 0; i < 20; i++) {
-    const pos = (i / 19) * 9;
-    const lo = Math.floor(pos);
-    const hi = Math.min(9, lo + 1);
-    const t = pos - lo;
-    out.push(Number((g10[lo] * (1 - t) + g10[hi] * t).toFixed(1)));
-  }
-  return out;
+  const fromLog = EQ_FREQS_10.map((f) => Math.log10(f));
+  return EQ_FREQS_20.map((targetFreq) => {
+    const targetLog = Math.log10(targetFreq);
+    if (targetLog <= fromLog[0]) return Number(clamp(g10[0], -12, 12, 0).toFixed(1));
+    const lastIdx = fromLog.length - 1;
+    if (targetLog >= fromLog[lastIdx]) return Number(clamp(g10[lastIdx], -12, 12, 0).toFixed(1));
+    let hi = 1;
+    while (hi < fromLog.length && fromLog[hi] < targetLog) hi++;
+    const lo = hi - 1;
+    const t = (targetLog - fromLog[lo]) / Math.max(1e-6, fromLog[hi] - fromLog[lo]);
+    const val = g10[lo] + (g10[hi] - g10[lo]) * t;
+    return Number((Math.round(clamp(val, -12, 12, 0) * 2) / 2).toFixed(1));
+  });
 }
 
 const NO_HMR_VITE_CLIENT = `
@@ -206,8 +216,16 @@ async function startServer() {
           ? focusGoal.trim().slice(0, 200)
           : 'Audiophile 32-bit / 384 kHz mastering clarity, harmonic restoration, dynamic punch, and sparkling upper air';
 
+      const crestVal = Number(sourceAnalysis?.crestDb ?? sourceAnalysis?.crestFactorDb ?? 12);
+      const spectralNote =
+        sourceAnalysis &&
+        typeof sourceAnalysis.lowPct === 'number' &&
+        typeof sourceAnalysis.midPct === 'number' &&
+        typeof sourceAnalysis.highPct === 'number'
+          ? `, Spectral Balance Low ${sourceAnalysis.lowPct}% / Mid ${sourceAnalysis.midPct}% / Air ${sourceAnalysis.highPct}%`
+          : '';
       const sourceTelemetryLine = sourceAnalysis
-        ? `- Decoded File PCM Analysis: Peak ${Number(sourceAnalysis.peakDb ?? -3).toFixed(2)} dBFS, RMS ${Number(sourceAnalysis.rmsDb ?? -18).toFixed(2)} dBFS, Crest Factor ${Number(sourceAnalysis.crestFactorDb ?? 12).toFixed(1)} dB, Clipped Samples ${Number(sourceAnalysis.clippedSamples ?? 0)}`
+        ? `- Decoded File PCM Analysis: Peak ${Number(sourceAnalysis.peakDb ?? -3).toFixed(2)} dBFS, RMS ${Number(sourceAnalysis.rmsDb ?? -18).toFixed(2)} dBFS, Crest Factor ${crestVal.toFixed(1)} dB, Clipped Samples ${Number(sourceAnalysis.clippedSamples ?? 0)}${spectralNote}`
         : null;
 
       const prompt = [

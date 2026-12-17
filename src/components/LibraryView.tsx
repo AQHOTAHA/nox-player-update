@@ -1,15 +1,19 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  ArrowUpDown,
+  Check,
   Download,
   FileAudio,
   FolderOpen,
   Heart,
+  ListMusic,
   ListPlus,
   Music2,
   Pause,
+  Pencil,
   Play,
   Plus,
   RotateCcw,
@@ -18,14 +22,18 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import { downloadTrackAudioFile } from '../audio/wavExport';
+import { formatLyricsToLrc, parseLrcText } from '../core/libraryEngine';
 import { Playlist, Track } from '../types/nox';
 import { BloodDripEdge } from './BloodDripLayer';
 
 interface LibraryViewProps {
   tracks: Track[];
   playlists: Playlist[];
+  queueTracks: Track[];
+  hasCustomQueue: boolean;
   currentTrackId: string;
   isPlaying: boolean;
   currentTime: number;
@@ -33,15 +41,28 @@ interface LibraryViewProps {
   onDismissImportNotice: () => void;
   onPlayTrack: (trackId: string, queueIds?: string[] | null) => void;
   onToggleFavorite: (trackId: string) => void;
-  onImportFiles: (files: FileList) => Promise<void>;
+  onImportFiles: (
+    files: FileList | File[],
+    onProgress?: (done: number, total: number, fileName: string) => void
+  ) => Promise<void>;
   onDeleteTrack: (trackId: string) => void;
+  onUpdateTrackMetadata?: (
+    trackId: string,
+    patch: Partial<Pick<Track, 'title' | 'artist' | 'album' | 'replayGainDb' | 'lyrics'>>
+  ) => Promise<void>;
   onRestoreOriginalTrack: (trackId: string) => Promise<void>;
   onVerifyIntegrity: () => Promise<number>;
   onCreatePlaylist: (name: string, description: string) => void;
+  onRenamePlaylist?: (playlistId: string, name: string, description?: string) => Promise<void>;
   onAddTrackToPlaylist: (playlistId: string, trackId: string) => void;
   onRemoveTrackFromPlaylist: (playlistId: string, trackId: string) => void;
   onReorderPlaylistTrack?: (playlistId: string, fromIndex: number, toIndex: number) => void;
   onDeletePlaylist: (playlistId: string) => void;
+  onPlayNextInQueue?: (trackId: string) => void;
+  onAddToQueue?: (trackId: string) => void;
+  onRemoveFromQueue?: (trackId: string) => void;
+  onReorderQueue?: (fromIndex: number, toIndex: number) => void;
+  onClearQueue?: () => void;
   lowResourceMode?: boolean;
 }
 
@@ -53,7 +74,8 @@ type LibraryFilter =
   | 'ai_mastered'
   | 'hires'
   | 'playlists';
-type SortKey = 'added' | 'title' | 'artist' | 'duration' | 'plays';
+type SortKey = 'added' | 'title' | 'artist' | 'album' | 'duration' | 'plays';
+type AsideTab = 'lyrics' | 'queue';
 
 function formatTime(sec: number): string {
   if (!Number.isFinite(sec) || sec < 0) return '0:00';
@@ -70,9 +92,74 @@ function formatListeningDuration(totalSec: number): string {
   return `${mins}m`;
 }
 
+async function collectDroppedFiles(dt: DataTransfer): Promise<File[]> {
+  const items = dt.items ? Array.from(dt.items) : [];
+  const entries = items
+    .map((item) =>
+      (item as DataTransferItem & { webkitGetAsEntry?: () => FileSystemEntry | null })
+        .webkitGetAsEntry?.()
+    )
+    .filter((entry): entry is FileSystemEntry => Boolean(entry));
+
+  if (entries.length === 0) {
+    return Array.from(dt.files || []);
+  }
+
+  const collected: File[] = [];
+
+  async function walk(entry: FileSystemEntry, prefix = ''): Promise<void> {
+    if (entry.isFile) {
+      const file = await new Promise<File | null>((resolve) => {
+        (entry as FileSystemFileEntry).file(
+          (f) => resolve(f),
+          () => resolve(null)
+        );
+      });
+      if (file) {
+        if (prefix && !file.webkitRelativePath) {
+          try {
+            Object.defineProperty(file, 'webkitRelativePath', {
+              value: `${prefix}/${file.name}`,
+              configurable: true,
+            });
+          } catch {
+            // Ignore read-only webkitRelativePath on strict runtimes
+          }
+        }
+        collected.push(file);
+      }
+      return;
+    }
+
+    if (entry.isDirectory) {
+      const reader = (entry as FileSystemDirectoryEntry).createReader();
+      const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+      while (true) {
+        const batch = await new Promise<FileSystemEntry[]>((resolve) => {
+          reader.readEntries(
+            (res) => resolve(res),
+            () => resolve([])
+          );
+        });
+        if (!batch.length) break;
+        for (const child of batch) {
+          await walk(child, nextPrefix);
+        }
+      }
+    }
+  }
+
+  for (const entry of entries) {
+    await walk(entry);
+  }
+  return collected.length > 0 ? collected : Array.from(dt.files || []);
+}
+
 export function LibraryView({
   tracks,
   playlists,
+  queueTracks,
+  hasCustomQueue,
   currentTrackId,
   isPlaying,
   currentTime,
@@ -82,44 +169,100 @@ export function LibraryView({
   onToggleFavorite,
   onImportFiles,
   onDeleteTrack,
+  onUpdateTrackMetadata,
   onRestoreOriginalTrack,
   onVerifyIntegrity,
   onCreatePlaylist,
+  onRenamePlaylist,
   onAddTrackToPlaylist,
   onRemoveTrackFromPlaylist,
   onReorderPlaylistTrack,
   onDeletePlaylist,
+  onPlayNextInQueue,
+  onAddToQueue,
+  onRemoveFromQueue,
+  onReorderQueue,
+  onClearQueue,
   lowResourceMode = false,
 }: LibraryViewProps) {
   const [filter, setFilter] = useState<LibraryFilter>('all');
   const [sortBy, setSortBy] = useState<SortKey>('added');
+  const [sortAsc, setSortAsc] = useState(false);
   const [search, setSearch] = useState('');
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
   const [newPlaylistName, setNewPlaylistName] = useState('');
+  const [editingPlaylistId, setEditingPlaylistId] = useState<string | null>(null);
+  const [editingPlaylistName, setEditingPlaylistName] = useState('');
   const [isDragging, setIsDragging] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [importProgress, setImportProgress] = useState<{
+    done: number;
+    total: number;
+    fileName: string;
+  } | null>(null);
   const [verifying, setVerifying] = useState(false);
   const [integrityNote, setIntegrityNote] = useState<string | null>(null);
-  const [showLyrics, setShowLyrics] = useState(true);
+  const [showAside, setShowAside] = useState(true);
+  const [asideTab, setAsideTab] = useState<AsideTab>('lyrics');
   const [playlistMenuTrackId, setPlaylistMenuTrackId] = useState<string | null>(null);
+  const [editingTrack, setEditingTrack] = useState<Track | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editArtist, setEditArtist] = useState('');
+  const [editAlbum, setEditAlbum] = useState('');
+  const [editReplayGain, setEditReplayGain] = useState('0');
+  const [editLyricsText, setEditLyricsText] = useState('');
+  const [savingMeta, setSavingMeta] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const menuContainerRef = useRef<HTMLDivElement | null>(null);
 
   const currentTrack = tracks.find((t) => t.id === currentTrackId) || tracks[0];
+
+  useEffect(() => {
+    if (!playlistMenuTrackId) return;
+    const handlePointer = (e: PointerEvent) => {
+      if (menuContainerRef.current && !menuContainerRef.current.contains(e.target as Node)) {
+        setPlaylistMenuTrackId(null);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPlaylistMenuTrackId(null);
+    };
+    window.addEventListener('pointerdown', handlePointer);
+    window.addEventListener('keydown', handleKey);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointer);
+      window.removeEventListener('keydown', handleKey);
+    };
+  }, [playlistMenuTrackId]);
 
   const stats = useMemo(() => {
     let totalPlays = 0;
     let totalListenSec = 0;
     let masteredCount = 0;
     let missingCount = 0;
+    let favoritesCount = 0;
+    let hiresCount = 0;
+    let recentCount = 0;
     for (const t of tracks) {
       totalPlays += t.playCount || 0;
       totalListenSec += t.totalListenSec || 0;
       if (t.hasMasteredOverride) masteredCount++;
       if (t.isMissingBlob) missingCount++;
+      if (t.isFavorite) favoritesCount++;
+      if ((t.sampleRate || 0) >= 88200) hiresCount++;
+      if (t.lastPlayedAt) recentCount++;
     }
-    return { totalPlays, totalListenSec, masteredCount, missingCount };
+    return {
+      totalPlays,
+      totalListenSec,
+      masteredCount,
+      missingCount,
+      favoritesCount,
+      hiresCount,
+      recentCount,
+    };
   }, [tracks]);
 
   const filteredTracks = useMemo(() => {
@@ -155,7 +298,8 @@ export function LibraryView({
         (t) =>
           t.title.toLowerCase().includes(q) ||
           t.artist.toLowerCase().includes(q) ||
-          t.album.toLowerCase().includes(q)
+          t.album.toLowerCase().includes(q) ||
+          t.format.toLowerCase().includes(q)
       );
     }
 
@@ -164,17 +308,25 @@ export function LibraryView({
       filter !== 'most_played' &&
       !(filter === 'playlists' && selectedPlaylistId)
     ) {
+      const dir = sortAsc ? 1 : -1;
       list.sort((a, b) => {
-        if (sortBy === 'title') return a.title.localeCompare(b.title);
-        if (sortBy === 'artist') return a.artist.localeCompare(b.artist);
-        if (sortBy === 'duration') return b.duration - a.duration;
-        if (sortBy === 'plays') return (b.playCount || 0) - (a.playCount || 0);
-        return b.addedAt - a.addedAt;
+        if (sortBy === 'title') {
+          return (sortAsc ? 1 : -1) * a.title.localeCompare(b.title);
+        }
+        if (sortBy === 'artist') {
+          return (sortAsc ? 1 : -1) * a.artist.localeCompare(b.artist);
+        }
+        if (sortBy === 'album') {
+          return (sortAsc ? 1 : -1) * a.album.localeCompare(b.album);
+        }
+        if (sortBy === 'duration') return dir * (a.duration - b.duration);
+        if (sortBy === 'plays') return dir * ((a.playCount || 0) - (b.playCount || 0));
+        return dir * (a.addedAt - b.addedAt);
       });
     }
 
     return list;
-  }, [tracks, filter, sortBy, search, selectedPlaylistId, playlists]);
+  }, [tracks, filter, sortBy, sortAsc, search, selectedPlaylistId, playlists]);
 
   const activeSelectedPlaylist =
     filter === 'playlists' && selectedPlaylistId
@@ -183,21 +335,28 @@ export function LibraryView({
 
   const visibleQueueIds = useMemo(() => filteredTracks.map((t) => t.id), [filteredTracks]);
 
-  const handleFiles = async (files: FileList | null) => {
+  const handleFiles = async (files: FileList | File[] | null) => {
     if (!files || files.length === 0) return;
     setImporting(true);
+    setImportProgress({ done: 0, total: files.length, fileName: '' });
     try {
-      await onImportFiles(files);
+      await onImportFiles(files, (done, total, fileName) => {
+        setImportProgress({ done, total, fileName });
+      });
     } finally {
       setImporting(false);
+      setImportProgress(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      if (folderInputRef.current) folderInputRef.current.value = '';
     }
   };
 
   const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(false);
-    if (e.dataTransfer.files?.length) {
-      await handleFiles(e.dataTransfer.files);
+    const files = await collectDroppedFiles(e.dataTransfer);
+    if (files.length > 0) {
+      await handleFiles(files);
     }
   };
 
@@ -215,6 +374,39 @@ export function LibraryView({
     }
   };
 
+  const openMetadataEditor = (track: Track) => {
+    setEditingTrack(track);
+    setEditTitle(track.title);
+    setEditArtist(track.artist);
+    setEditAlbum(track.album);
+    setEditReplayGain(String(track.replayGainDb ?? 0));
+    setEditLyricsText(formatLyricsToLrc(track.lyrics));
+    setPlaylistMenuTrackId(null);
+  };
+
+  const handleSaveMetadata = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingTrack || !onUpdateTrackMetadata) return;
+    setSavingMeta(true);
+    try {
+      const parsedGain = Number(editReplayGain);
+      const safeGain = Number.isFinite(parsedGain)
+        ? Math.max(-18, Math.min(12, parsedGain))
+        : 0;
+      const parsedLyrics = parseLrcText(editLyricsText);
+      await onUpdateTrackMetadata(editingTrack.id, {
+        title: editTitle.trim() || editingTrack.title,
+        artist: editArtist.trim() || editingTrack.artist,
+        album: editAlbum.trim() || editingTrack.album,
+        replayGainDb: safeGain,
+        lyrics: parsedLyrics.length > 0 ? parsedLyrics : undefined,
+      });
+      setEditingTrack(null);
+    } finally {
+      setSavingMeta(false);
+    }
+  };
+
   const activeLyricIndex = useMemo(() => {
     if (!currentTrack?.lyrics?.length) return -1;
     let idx = 0;
@@ -223,6 +415,16 @@ export function LibraryView({
     }
     return idx;
   }, [currentTrack, currentTime]);
+
+  const filterTabs: { id: LibraryFilter; label: string; count?: number }[] = [
+    { id: 'all', label: 'All Tracks', count: tracks.length },
+    { id: 'favorites', label: 'Favorites', count: stats.favoritesCount },
+    { id: 'most_played', label: 'Most Played' },
+    { id: 'recent', label: 'Recently Played', count: stats.recentCount },
+    { id: 'ai_mastered', label: 'AI Mastered', count: stats.masteredCount },
+    { id: 'hires', label: 'Hi-Res 96k+', count: stats.hiresCount },
+    { id: 'playlists', label: 'Playlists', count: playlists.length },
+  ];
 
   return (
     <div className="space-y-6">
@@ -254,6 +456,21 @@ export function LibraryView({
           />
 
           <button
+            onClick={() => {
+              setShowAside(true);
+              setAsideTab('queue');
+            }}
+            className={`px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 border transition-colors ${
+              showAside && asideTab === 'queue'
+                ? 'nox-active-surface text-white'
+                : 'nox-glass-subtle text-zinc-100'
+            }`}
+          >
+            <ListMusic className="w-3.5 h-3.5" style={{ color: 'var(--nox-accent-secondary)' }} />
+            <span>Up Next ({queueTracks.length})</span>
+          </button>
+
+          <button
             onClick={handleVerifyIntegrity}
             disabled={verifying}
             className="px-3.5 py-2 rounded-xl nox-glass-subtle text-xs font-medium text-zinc-100 flex items-center gap-1.5 whitespace-nowrap shrink-0"
@@ -277,13 +494,19 @@ export function LibraryView({
             className="px-4 py-2 rounded-xl nox-accent-btn text-xs font-medium text-white flex items-center gap-2 whitespace-nowrap shrink-0"
           >
             <Upload className="w-4 h-4" />
-            <span>{importing ? 'Decoding Audio...' : 'Import Audio Files'}</span>
+            <span>
+              {importing && importProgress
+                ? `Importing ${Math.min(importProgress.done + 1, importProgress.total)}/${importProgress.total}`
+                : importing
+                  ? 'Decoding Audio...'
+                  : 'Import Audio Files'}
+            </span>
           </button>
         </div>
       </div>
 
-      {/* Notices: Duplicate Import / Missing File Integrity */}
-      {(importNotice || integrityNote || stats.missingCount > 0) && (
+      {/* Notices: Duplicate Import / Missing File Integrity / Progress */}
+      {(importProgress || importNotice || integrityNote || stats.missingCount > 0) && (
         <div
           className="rounded-xl px-4 py-3 border text-xs text-zinc-200 flex flex-wrap items-center justify-between gap-3"
           style={{
@@ -291,23 +514,29 @@ export function LibraryView({
             borderColor: 'rgba(var(--nox-secondary-rgb), 0.42)',
           }}
         >
-          <div className="flex items-center gap-2">
-            {stats.missingCount > 0 ? (
+          <div className="flex items-center gap-2 min-w-0">
+            {stats.missingCount > 0 && !importProgress ? (
               <AlertTriangle className="w-4 h-4 shrink-0" style={{ color: 'var(--nox-accent-secondary)' }} />
             ) : (
               <Sparkles className="w-4 h-4 shrink-0" style={{ color: 'var(--nox-accent-secondary)' }} />
             )}
-            <span>
-              {importNotice || integrityNote || `${stats.missingCount} track(s) are missing their stored audio blob.`}
+            <span className="truncate">
+              {importProgress
+                ? `Decoding audio (${importProgress.done}/${importProgress.total})${
+                    importProgress.fileName ? `: ${importProgress.fileName}` : '...'
+                  }`
+                : importNotice ||
+                  integrityNote ||
+                  `${stats.missingCount} track(s) are missing their stored audio blob.`}
             </span>
           </div>
-          {(importNotice || integrityNote) && (
+          {!importProgress && (importNotice || integrityNote) && (
             <button
               onClick={() => {
                 onDismissImportNotice();
                 setIntegrityNote(null);
               }}
-              className="text-[11px] text-zinc-400 hover:text-white"
+              className="text-[11px] text-zinc-400 hover:text-white shrink-0"
             >
               Dismiss
             </button>
@@ -336,15 +565,15 @@ export function LibraryView({
         <div className="flex items-center gap-3 text-xs text-zinc-300">
           <FileAudio className="w-4 h-4 shrink-0" style={{ color: 'var(--nox-accent-secondary)' }} />
           <span>
-            Drop local audio files here for duplicate-checked IndexedDB storage. Original files on disk remain untouched unless explicitly replaced in AI Master.
+            Drop local audio files or folders here for duplicate-checked IndexedDB storage. Original files on disk remain untouched unless explicitly replaced in AI Master.
           </span>
         </div>
         <button
-          onClick={() => setShowLyrics((v) => !v)}
+          onClick={() => setShowAside((v) => !v)}
           className="text-xs hover:underline whitespace-nowrap shrink-0 transition-colors"
           style={{ color: 'var(--nox-accent-secondary)' }}
         >
-          {showLyrics ? 'Hide Active Lyrics' : 'Show Active Lyrics'}
+          {showAside ? 'Hide Side Panel' : 'Show Lyrics & Queue'}
         </button>
       </div>
 
@@ -357,47 +586,55 @@ export function LibraryView({
             borderColor: 'rgba(var(--nox-accent-rgb), 0.35)',
           }}
         >
-          {(
-            [
-              ['all', 'All Tracks'],
-              ['favorites', 'Favorites'],
-              ['most_played', 'Most Played'],
-              ['recent', 'Recently Played'],
-              ['ai_mastered', 'AI Mastered'],
-              ['hires', 'Hi-Res 96k+'],
-              ['playlists', 'Playlists'],
-            ] as [LibraryFilter, string][]
-          ).map(([id, label]) => (
+          {filterTabs.map((tab) => (
             <button
-              key={id}
-              onClick={() => setFilter(id)}
+              key={tab.id}
+              onClick={() => setFilter(tab.id)}
               className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 border ${
-                filter === id
+                filter === tab.id
                   ? 'nox-active-surface text-white'
                   : 'border-transparent text-zinc-400 hover:text-white'
               }`}
             >
-              {label}
+              {tab.label}
+              {typeof tab.count === 'number' ? ` (${tab.count})` : ''}
             </button>
           ))}
         </div>
 
-        <div className="flex items-center gap-3 flex-1 sm:flex-initial justify-end">
+        <div className="flex items-center gap-2.5 flex-1 sm:flex-initial justify-end">
           <div className="relative w-full sm:w-64">
             <Search className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search title, artist, album"
-              className="w-full pl-9 pr-3 py-2 rounded-xl bg-black/75 border text-xs text-white placeholder:text-zinc-500 focus:outline-none"
+              placeholder="Search title, artist, album, format"
+              className="w-full pl-9 pr-8 py-2 rounded-xl bg-black/75 border text-xs text-white placeholder:text-zinc-500 focus:outline-none"
               style={{ borderColor: 'rgba(var(--nox-accent-rgb), 0.35)' }}
             />
+            {search && (
+              <button
+                onClick={() => setSearch('')}
+                aria-label="Clear search"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-white"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
 
           <select
             value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as SortKey)}
+            onChange={(e) => {
+              const next = e.target.value as SortKey;
+              setSortBy(next);
+              if (next === 'title' || next === 'artist' || next === 'album') {
+                setSortAsc(true);
+              } else {
+                setSortAsc(false);
+              }
+            }}
             aria-label="Sort tracks"
             className="px-3 py-2 rounded-xl bg-black/75 border text-xs text-zinc-200 focus:outline-none"
             style={{ borderColor: 'rgba(var(--nox-accent-rgb), 0.35)' }}
@@ -406,8 +643,20 @@ export function LibraryView({
             <option value="plays" className="bg-black text-zinc-100">Sort: Most Played</option>
             <option value="title" className="bg-black text-zinc-100">Sort: Title</option>
             <option value="artist" className="bg-black text-zinc-100">Sort: Artist</option>
+            <option value="album" className="bg-black text-zinc-100">Sort: Album</option>
             <option value="duration" className="bg-black text-zinc-100">Sort: Duration</option>
           </select>
+
+          <button
+            onClick={() => setSortAsc((v) => !v)}
+            title={sortAsc ? 'Sort Ascending' : 'Sort Descending'}
+            aria-label={sortAsc ? 'Sort ascending' : 'Sort descending'}
+            className="px-2.5 py-2 rounded-xl bg-black/75 border text-xs text-zinc-300 hover:text-white flex items-center gap-1 whitespace-nowrap shrink-0"
+            style={{ borderColor: 'rgba(var(--nox-accent-rgb), 0.35)' }}
+          >
+            <ArrowUpDown className="w-3.5 h-3.5" />
+            <span>{sortAsc ? 'Asc' : 'Desc'}</span>
+          </button>
         </div>
       </div>
 
@@ -422,9 +671,10 @@ export function LibraryView({
               {playlists.map((pl) => (
                 <div key={pl.id} className="flex items-center gap-1">
                   <button
-                    onClick={() =>
-                      setSelectedPlaylistId(selectedPlaylistId === pl.id ? null : pl.id)
-                    }
+                    onClick={() => {
+                      setSelectedPlaylistId(selectedPlaylistId === pl.id ? null : pl.id);
+                      setEditingPlaylistId(null);
+                    }}
                     className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 ${
                       selectedPlaylistId === pl.id
                         ? 'nox-active-surface text-white'
@@ -433,12 +683,28 @@ export function LibraryView({
                   >
                     {pl.name} ({pl.trackIds.length})
                   </button>
+                  {onRenamePlaylist && (
+                    <button
+                      onClick={() => {
+                        setEditingPlaylistId(pl.id);
+                        setEditingPlaylistName(pl.name);
+                        setSelectedPlaylistId(pl.id);
+                      }}
+                      title="Rename playlist"
+                      aria-label={`Rename ${pl.name}`}
+                      className="p-1.5 rounded-lg text-zinc-400 hover:text-white transition-colors"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                   <button
                     onClick={() => {
                       if (selectedPlaylistId === pl.id) setSelectedPlaylistId(null);
+                      if (editingPlaylistId === pl.id) setEditingPlaylistId(null);
                       onDeletePlaylist(pl.id);
                     }}
                     title="Delete playlist"
+                    aria-label={`Delete ${pl.name}`}
                     className="p-1.5 rounded-lg text-zinc-400 hover:text-white transition-colors"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -474,6 +740,41 @@ export function LibraryView({
             </form>
           </div>
 
+          {editingPlaylistId && onRenamePlaylist && (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!editingPlaylistName.trim()) return;
+                await onRenamePlaylist(editingPlaylistId, editingPlaylistName.trim());
+                setEditingPlaylistId(null);
+              }}
+              className="pt-3 border-t border-white/10 flex flex-wrap items-center gap-2 text-xs"
+            >
+              <span className="text-zinc-400">Rename playlist:</span>
+              <input
+                type="text"
+                value={editingPlaylistName}
+                onChange={(e) => setEditingPlaylistName(e.target.value)}
+                className="px-3 py-1.5 rounded-lg bg-black/75 border text-xs text-white focus:outline-none"
+                style={{ borderColor: 'rgba(var(--nox-accent-rgb), 0.45)' }}
+              />
+              <button
+                type="submit"
+                className="px-3 py-1.5 rounded-lg nox-accent-btn text-xs font-medium text-white flex items-center gap-1"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>Save Name</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditingPlaylistId(null)}
+                className="px-3 py-1.5 rounded-lg nox-glass-subtle text-xs text-zinc-300 hover:text-white"
+              >
+                Cancel
+              </button>
+            </form>
+          )}
+
           {activeSelectedPlaylist && activeSelectedPlaylist.trackIds.length > 0 && (
             <div className="pt-3 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="text-zinc-400">
@@ -494,9 +795,9 @@ export function LibraryView({
         </div>
       )}
 
-      {/* Main Content Split: Track Table + Active Track Lyrics/Inspection */}
-      <div className={`grid gap-6 ${showLyrics ? 'lg:grid-cols-[1fr_320px]' : 'grid-cols-1'}`}>
-        <div className="nox-glass overflow-hidden">
+      {/* Main Content Split: Track Table + Active Track Lyrics & Up Next Queue */}
+      <div className={`grid gap-6 ${showAside ? 'lg:grid-cols-[1fr_340px]' : 'grid-cols-1'}`}>
+        <div className="nox-glass overflow-visible">
           {filteredTracks.length === 0 ? (
             <div className="py-16 px-6 text-center space-y-3">
               <Music2
@@ -510,11 +811,11 @@ export function LibraryView({
             </div>
           ) : (
             <div className="divide-y divide-white/5">
-              <div className="grid grid-cols-[44px_1fr_140px_90px_176px] items-center px-4 py-2.5 text-[11px] text-zinc-400 font-medium">
+              <div className="grid grid-cols-[44px_1fr_auto] sm:grid-cols-[44px_1fr_140px_76px_176px] items-center px-4 py-2.5 text-[11px] text-zinc-400 font-medium">
                 <span></span>
                 <span>Track</span>
                 <span className="hidden sm:block">Format</span>
-                <span className="text-right">Duration</span>
+                <span className="hidden sm:block text-right">Duration</span>
                 <span className="text-right">Actions</span>
               </div>
 
@@ -524,10 +825,12 @@ export function LibraryView({
                 const playlistIndex = activeSelectedPlaylist
                   ? activeSelectedPlaylist.trackIds.indexOf(track.id)
                   : -1;
+                const isMenuOpen = playlistMenuTrackId === track.id;
+
                 return (
                   <div
                     key={track.id}
-                    className={`grid grid-cols-[44px_1fr_auto] sm:grid-cols-[44px_1fr_140px_90px_176px] items-center px-4 py-2.5 transition-colors ${
+                    className={`grid grid-cols-[44px_1fr_auto] sm:grid-cols-[44px_1fr_140px_76px_176px] items-center px-4 py-2.5 transition-colors ${
                       active ? '' : 'hover:bg-white/[0.03]'
                     }`}
                     style={
@@ -605,7 +908,10 @@ export function LibraryView({
                       {formatTime(track.duration)}
                     </span>
 
-                    <div className="flex items-center justify-end gap-0.5 relative">
+                    <div
+                      ref={isMenuOpen ? menuContainerRef : undefined}
+                      className="flex items-center justify-end gap-0.5 relative"
+                    >
                       {activeSelectedPlaylist && onReorderPlaylistTrack && playlistIndex !== -1 && !search.trim() && (
                         <>
                           <button
@@ -667,11 +973,9 @@ export function LibraryView({
 
                       <button
                         onClick={() =>
-                          setPlaylistMenuTrackId(
-                            playlistMenuTrackId === track.id ? null : track.id
-                          )
+                          setPlaylistMenuTrackId(isMenuOpen ? null : track.id)
                         }
-                        aria-label="Add to playlist"
+                        aria-label="Queue, metadata, and playlist options"
                         className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10 transition-colors"
                       >
                         <ListPlus className="w-3.5 h-3.5" />
@@ -702,9 +1006,61 @@ export function LibraryView({
                         </button>
                       )}
 
-                      {playlistMenuTrackId === track.id && (
-                        <div className="absolute right-0 top-9 z-20 w-48 nox-glass-elevated p-2 space-y-1">
-                          <p className="px-2 py-1 text-[11px] text-zinc-400">Assign to Playlist</p>
+                      {isMenuOpen && (
+                        <div className="absolute right-0 top-9 z-30 w-56 nox-glass-elevated p-2 space-y-1">
+                          {(onPlayNextInQueue || onAddToQueue || onUpdateTrackMetadata) && (
+                            <div className="space-y-0.5 pb-1.5 border-b border-white/10">
+                              {onPlayNextInQueue && (
+                                <button
+                                  onClick={() => {
+                                    onPlayNextInQueue(track.id);
+                                    setShowAside(true);
+                                    setAsideTab('queue');
+                                    setPlaylistMenuTrackId(null);
+                                  }}
+                                  className="w-full text-left px-2 py-1.5 rounded-lg text-xs text-zinc-100 hover:bg-white/10 flex items-center justify-between"
+                                >
+                                  <span>Play Next</span>
+                                  <span
+                                    className="text-[11px]"
+                                    style={{ color: 'var(--nox-accent-secondary)' }}
+                                  >
+                                    Queue
+                                  </span>
+                                </button>
+                              )}
+                              {onAddToQueue && (
+                                <button
+                                  onClick={() => {
+                                    onAddToQueue(track.id);
+                                    setShowAside(true);
+                                    setAsideTab('queue');
+                                    setPlaylistMenuTrackId(null);
+                                  }}
+                                  className="w-full text-left px-2 py-1.5 rounded-lg text-xs text-zinc-100 hover:bg-white/10 flex items-center justify-between"
+                                >
+                                  <span>Add to Up Next</span>
+                                  <span
+                                    className="text-[11px]"
+                                    style={{ color: 'var(--nox-accent-secondary)' }}
+                                  >
+                                    End
+                                  </span>
+                                </button>
+                              )}
+                              {onUpdateTrackMetadata && (
+                                <button
+                                  onClick={() => openMetadataEditor(track)}
+                                  className="w-full text-left px-2 py-1.5 rounded-lg text-xs text-zinc-100 hover:bg-white/10 flex items-center justify-between"
+                                >
+                                  <span>Edit Info & Lyrics</span>
+                                  <Pencil className="w-3 h-3 text-zinc-400" />
+                                </button>
+                              )}
+                            </div>
+                          )}
+
+                          <p className="px-2 pt-1 text-[11px] text-zinc-400">Assign to Playlist</p>
                           {playlists.length === 0 ? (
                             <p className="px-2 py-1 text-xs text-zinc-300">
                               Create a playlist in the Playlists tab first.
@@ -743,68 +1099,321 @@ export function LibraryView({
           )}
         </div>
 
-        {/* Active Track & Synchronized Lyrics Panel */}
-        {showLyrics && currentTrack && (
+        {/* Side Panel: Active Track Lyrics OR Live Up Next Queue */}
+        {showAside && currentTrack && (
           <aside className="relative nox-glass p-5 flex flex-col justify-between space-y-5 h-fit overflow-visible">
-            <div className="space-y-4">
-              <div
-                className="relative aspect-square rounded-xl overflow-hidden border"
-                style={{
-                  borderColor: 'rgba(var(--nox-accent-rgb), 0.45)',
-                  boxShadow:
-                    '0 12px 32px -8px rgba(var(--nox-accent-rgb), calc(var(--nox-glow-intensity) * 0.72))',
-                }}
+            {/* Switch between Now Playing Lyrics and Live Queue */}
+            <div
+              className="grid grid-cols-2 gap-1 p-1 rounded-xl border"
+              style={{
+                backgroundColor: 'rgba(var(--nox-bg-rgb), 0.78)',
+                borderColor: 'rgba(var(--nox-accent-rgb), 0.35)',
+              }}
+            >
+              <button
+                onClick={() => setAsideTab('lyrics')}
+                className={`py-1.5 rounded-lg text-xs font-medium transition-colors border ${
+                  asideTab === 'lyrics'
+                    ? 'nox-active-surface text-white'
+                    : 'border-transparent text-zinc-400 hover:text-white'
+                }`}
               >
-                <img
-                  key={currentTrack.id}
-                  src={currentTrack.artworkUrl}
-                  alt={currentTrack.title}
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover nox-artwork-fade"
-                />
-              </div>
-              <div>
-                <h3 className="font-display text-lg font-semibold text-white">
-                  {currentTrack.title}
-                </h3>
-                <p className="text-xs text-zinc-400 mt-0.5">
-                  {currentTrack.artist} · {currentTrack.album}
-                </p>
-                <p
-                  className="text-[11px] font-mono mt-1.5"
-                  style={{ color: 'var(--nox-accent-secondary)' }}
-                >
-                  {currentTrack.format} · ReplayGain {currentTrack.replayGainDb ?? 0} dB
-                </p>
-              </div>
+                Track & Lyrics
+              </button>
+              <button
+                onClick={() => setAsideTab('queue')}
+                className={`py-1.5 rounded-lg text-xs font-medium transition-colors border ${
+                  asideTab === 'queue'
+                    ? 'nox-active-surface text-white'
+                    : 'border-transparent text-zinc-400 hover:text-white'
+                }`}
+              >
+                Up Next ({queueTracks.length})
+              </button>
             </div>
 
-            <div className="border-t border-white/10 pt-4 space-y-2.5">
-              <h4 className="text-xs font-medium text-zinc-400">Timed Lyrics</h4>
-              {currentTrack.lyrics && currentTrack.lyrics.length > 0 ? (
-                <div className="space-y-2">
-                  {currentTrack.lyrics.map((line, i) => (
-                    <p
-                      key={i}
-                      className={`text-xs leading-relaxed transition-colors ${
-                        i === activeLyricIndex ? 'text-white font-medium' : 'text-zinc-500'
-                      }`}
-                    >
-                      {line.text}
-                    </p>
-                  ))}
+            {asideTab === 'lyrics' ? (
+              <>
+                <div className="space-y-4">
+                  <div
+                    className="relative aspect-square rounded-xl overflow-hidden border"
+                    style={{
+                      borderColor: 'rgba(var(--nox-accent-rgb), 0.45)',
+                      boxShadow:
+                        '0 12px 32px -8px rgba(var(--nox-accent-rgb), calc(var(--nox-glow-intensity) * 0.72))',
+                    }}
+                  >
+                    <img
+                      key={currentTrack.id}
+                      src={currentTrack.artworkUrl}
+                      alt={currentTrack.title}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover nox-artwork-fade"
+                    />
+                  </div>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <h3 className="font-display text-lg font-semibold text-white truncate">
+                        {currentTrack.title}
+                      </h3>
+                      <p className="text-xs text-zinc-400 mt-0.5 truncate">
+                        {currentTrack.artist} · {currentTrack.album}
+                      </p>
+                      <p
+                        className="text-[11px] font-mono mt-1.5"
+                        style={{ color: 'var(--nox-accent-secondary)' }}
+                      >
+                        {currentTrack.format} · ReplayGain {currentTrack.replayGainDb ?? 0} dB
+                      </p>
+                    </div>
+                    {onUpdateTrackMetadata && (
+                      <button
+                        onClick={() => openMetadataEditor(currentTrack)}
+                        title="Edit track metadata & lyrics"
+                        aria-label={`Edit ${currentTrack.title}`}
+                        className="p-2 rounded-lg nox-glass-subtle text-zinc-300 hover:text-white shrink-0"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
                 </div>
-              ) : (
-                <p className="text-xs text-zinc-500">
-                  No synchronized LRC lyrics embedded for this local audio file.
-                </p>
-              )}
-            </div>
+
+                <div className="border-t border-white/10 pt-4 space-y-2.5">
+                  <h4 className="text-xs font-medium text-zinc-400">Timed Lyrics</h4>
+                  {currentTrack.lyrics && currentTrack.lyrics.length > 0 ? (
+                    <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                      {currentTrack.lyrics.map((line, i) => (
+                        <p
+                          key={i}
+                          className={`text-xs leading-relaxed transition-colors ${
+                            i === activeLyricIndex ? 'text-white font-medium' : 'text-zinc-500'
+                          }`}
+                        >
+                          {line.text}
+                        </p>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-zinc-500">
+                      No synchronized LRC lyrics embedded for this local audio file. Click Edit to paste LRC lines.
+                    </p>
+                  )}
+                </div>
+              </>
+            ) : (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="text-zinc-400">
+                    {hasCustomQueue ? 'Custom Playback Queue' : 'Library Playback Order'}
+                  </span>
+                  {hasCustomQueue && onClearQueue && (
+                    <button
+                      onClick={onClearQueue}
+                      className="text-[11px] hover:underline"
+                      style={{ color: 'var(--nox-accent-secondary)' }}
+                    >
+                      Reset Order
+                    </button>
+                  )}
+                </div>
+
+                <div className="space-y-1.5 max-h-[420px] overflow-y-auto pr-1">
+                  {queueTracks.map((qt, qIdx) => {
+                    const isCurrent = qt.id === currentTrackId;
+                    return (
+                      <div
+                        key={`${qt.id}-${qIdx}`}
+                        className={`flex items-center gap-2 p-2 rounded-xl border transition-colors ${
+                          isCurrent
+                            ? 'nox-active-surface'
+                            : 'bg-black/45 border-white/10 hover:border-white/20'
+                        }`}
+                      >
+                        <button
+                          onClick={() =>
+                            onPlayTrack(
+                              qt.id,
+                              queueTracks.map((item) => item.id)
+                            )
+                          }
+                          className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
+                        >
+                          <span className="text-[10px] font-mono text-zinc-500 w-4 text-right tabular-nums shrink-0">
+                            {qIdx + 1}
+                          </span>
+                          <img
+                            src={qt.artworkUrl}
+                            alt={qt.title}
+                            referrerPolicy="no-referrer"
+                            className="w-8 h-8 rounded-md object-cover shrink-0 border border-white/10"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs font-medium text-white truncate">{qt.title}</p>
+                            <p className="text-[11px] text-zinc-400 truncate">
+                              {qt.artist} · {formatTime(qt.duration)}
+                            </p>
+                          </div>
+                        </button>
+
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          {onReorderQueue && (
+                            <>
+                              <button
+                                onClick={() => onReorderQueue(qIdx, qIdx - 1)}
+                                disabled={qIdx === 0}
+                                aria-label={`Move ${qt.title} up in queue`}
+                                className="p-1 rounded text-zinc-400 hover:text-white disabled:opacity-25"
+                              >
+                                <ArrowUp className="w-3 h-3" />
+                              </button>
+                              <button
+                                onClick={() => onReorderQueue(qIdx, qIdx + 1)}
+                                disabled={qIdx === queueTracks.length - 1}
+                                aria-label={`Move ${qt.title} down in queue`}
+                                className="p-1 rounded text-zinc-400 hover:text-white disabled:opacity-25"
+                              >
+                                <ArrowDown className="w-3 h-3" />
+                              </button>
+                            </>
+                          )}
+                          {onRemoveFromQueue && queueTracks.length > 1 && (
+                            <button
+                              onClick={() => onRemoveFromQueue(qt.id)}
+                              aria-label={`Remove ${qt.title} from queue`}
+                              className="p-1 rounded text-zinc-400 hover:text-white"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             <BloodDripEdge variant="card" disabled={lowResourceMode} />
           </aside>
         )}
       </div>
+
+      {/* Metadata & LRC Lyrics Editor Modal */}
+      {editingTrack && (
+        <div
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
+          onClick={() => setEditingTrack(null)}
+        >
+          <form
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleSaveMetadata}
+            className="w-full max-w-lg nox-glass-elevated p-6 space-y-4"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-lg font-semibold text-white">
+                  Edit Track Metadata & Lyrics
+                </h2>
+                <p className="text-xs text-zinc-400 mt-0.5">
+                  Updates persist in IndexedDB and apply immediately to active playback.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingTrack(null)}
+                aria-label="Close editor"
+                className="p-2 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="space-y-1 text-xs">
+                <span className="text-zinc-300">Title</span>
+                <input
+                  type="text"
+                  value={editTitle}
+                  onChange={(e) => setEditTitle(e.target.value)}
+                  required
+                  className="w-full px-3 py-2 rounded-xl bg-black/75 border text-xs text-white focus:outline-none"
+                  style={{ borderColor: 'rgba(var(--nox-accent-rgb), 0.4)' }}
+                />
+              </label>
+
+              <label className="space-y-1 text-xs">
+                <span className="text-zinc-300">Artist</span>
+                <input
+                  type="text"
+                  value={editArtist}
+                  onChange={(e) => setEditArtist(e.target.value)}
+                  required
+                  className="w-full px-3 py-2 rounded-xl bg-black/75 border text-xs text-white focus:outline-none"
+                  style={{ borderColor: 'rgba(var(--nox-accent-rgb), 0.4)' }}
+                />
+              </label>
+
+              <label className="space-y-1 text-xs">
+                <span className="text-zinc-300">Album</span>
+                <input
+                  type="text"
+                  value={editAlbum}
+                  onChange={(e) => setEditAlbum(e.target.value)}
+                  required
+                  className="w-full px-3 py-2 rounded-xl bg-black/75 border text-xs text-white focus:outline-none"
+                  style={{ borderColor: 'rgba(var(--nox-accent-rgb), 0.4)' }}
+                />
+              </label>
+
+              <label className="space-y-1 text-xs">
+                <span className="text-zinc-300">ReplayGain (dB)</span>
+                <input
+                  type="number"
+                  step="0.2"
+                  min={-18}
+                  max={12}
+                  value={editReplayGain}
+                  onChange={(e) => setEditReplayGain(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-black/75 border text-xs font-mono text-white focus:outline-none"
+                  style={{ borderColor: 'rgba(var(--nox-accent-rgb), 0.4)' }}
+                />
+              </label>
+            </div>
+
+            <label className="block space-y-1 text-xs">
+              <span className="text-zinc-300">
+                Synchronized Lyrics (LRC timestamps `[mm:ss.xx]` or plain lines)
+              </span>
+              <textarea
+                rows={5}
+                value={editLyricsText}
+                onChange={(e) => setEditLyricsText(e.target.value)}
+                placeholder={'[00:00.00] First line\n[00:12.50] Second line'}
+                className="w-full px-3 py-2 rounded-xl bg-black/75 border text-xs font-mono text-white placeholder:text-zinc-500 focus:outline-none"
+                style={{ borderColor: 'rgba(var(--nox-accent-rgb), 0.4)' }}
+              />
+            </label>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingTrack(null)}
+                className="px-4 py-2 rounded-xl nox-glass-subtle text-xs font-medium text-zinc-200"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingMeta}
+                className="px-4 py-2 rounded-xl nox-accent-btn text-xs font-medium text-white"
+              >
+                {savingMeta ? 'Saving...' : 'Save Metadata'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

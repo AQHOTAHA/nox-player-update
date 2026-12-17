@@ -1,5 +1,7 @@
 import { ChangeEvent, useRef, useState } from 'react';
-import { CheckCircle2, Download, FileCode2, Info, Monitor, Shield, Upload } from 'lucide-react';
+import { CheckCircle2, Cpu, Download, FileCode2, Info, Monitor, Shield, Upload } from 'lucide-react';
+import { noxEngine } from '../audio/NoxAudioEngine';
+import { isTauriRuntime, supportsFileSystemPicker } from '../core/desktopBridge';
 import { AppSettings } from '../types/nox';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -58,7 +60,7 @@ export function WindowsArchView({ settings, onImportSettings }: WindowsArchViewP
       supported: true,
     },
     {
-      feature: 'Visualizer Studio (10 Real-Time FFT & Time-Domain Engines)',
+      feature: 'Visualizer Studio (12 Real-Time FFT, 3D & Time-Domain Engines)',
       webStatus: 'Live 60fps AnalyserNode',
       nativeStatus: 'Shared Ringbuffer + GPU Canvas',
       supported: true,
@@ -182,6 +184,86 @@ export function WindowsArchView({ settings, onImportSettings }: WindowsArchViewP
           </div>
         </div>
       </div>
+
+      {/* Live Runtime & Cross-Platform Readiness */}
+      {(() => {
+        const isTauri = isTauriRuntime();
+        const isStandalone =
+          typeof window !== 'undefined' &&
+          (window.matchMedia?.('(display-mode: standalone)').matches ||
+            (window.navigator as unknown as { standalone?: boolean }).standalone === true);
+        const runtimeLabel = isTauri
+          ? 'Tauri 2 Desktop IPC'
+          : isStandalone
+            ? 'Standalone PWA Window'
+            : 'Browser Runtime';
+        const sampleRateKhz = (noxEngine.getContextSampleRate() / 1000).toFixed(1);
+        const hasMediaSession = typeof navigator !== 'undefined' && 'mediaSession' in navigator;
+        const hasDiskPicker = supportsFileSystemPicker();
+        const hasServiceWorker = typeof navigator !== 'undefined' && 'serviceWorker' in navigator;
+        const hasMicSidechain =
+          typeof navigator !== 'undefined' &&
+          Boolean(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+
+        const checks = [
+          { label: 'Execution Shell', value: runtimeLabel, active: true },
+          { label: 'Audio Output Engine', value: `${sampleRateKhz} kHz · Web Audio 32f`, active: true },
+          {
+            label: 'Media Session / Lockscreen',
+            value: hasMediaSession ? 'Active (Hardware & Lockscreen)' : 'Unavailable',
+            active: hasMediaSession,
+          },
+          {
+            label: 'Direct Disk Save Picker',
+            value: hasDiskPicker ? 'File System Access API' : 'Download Blob Fallback',
+            active: hasDiskPicker,
+          },
+          {
+            label: 'Offline PWA Service Worker',
+            value: hasServiceWorker ? 'Supported' : 'Unavailable',
+            active: hasServiceWorker,
+          },
+          {
+            label: 'Adaptive Mic Sidechain',
+            value: hasMicSidechain ? 'Ready (getUserMedia)' : 'Unavailable',
+            active: hasMicSidechain,
+          },
+        ];
+
+        return (
+          <div className="nox-glass p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Cpu className="w-4 h-4" style={{ color: 'var(--nox-accent-secondary)' }} />
+                <h2 className="font-display text-sm font-semibold text-white">
+                  Live Cross-Platform Runtime Diagnostics
+                </h2>
+              </div>
+              <span className="text-[11px] font-mono text-zinc-400">
+                {isTauri ? 'Native Desktop IPC Connected' : 'Web / Android PWA Sandbox'}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {checks.map((item) => (
+                <div
+                  key={item.label}
+                  className="nox-glass-subtle px-3.5 py-2.5 flex items-center justify-between gap-3"
+                >
+                  <span className="text-[11px] text-zinc-400">{item.label}</span>
+                  <span
+                    className="text-[11px] font-mono text-right"
+                    style={{
+                      color: item.active ? 'var(--nox-accent-secondary)' : '#A1A1AA',
+                    }}
+                  >
+                    {item.value}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Honest Runtime Boundary Notice */}
       <div className="nox-glass p-5 flex items-start gap-3.5">

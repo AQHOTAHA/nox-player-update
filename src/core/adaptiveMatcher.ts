@@ -1,4 +1,4 @@
-import { AdaptiveRule, SimulatedAppContext } from '../types/nox';
+import { AdaptiveRule, AdaptiveSettings, SimulatedAppContext } from '../types/nox';
 
 function escapeRegex(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -61,3 +61,37 @@ export function resolveContextAutomation(
     minFloorOverride: matchedRule ? matchedRule.duckingFloor : null,
   };
 }
+
+/**
+ * Deterministic adaptive gain target calculation used by NoxAudioEngine.
+ * When preserveEnvironmentalAudio is active, onset shifts earlier (-52 dBFS) with
+ * steeper sensitivity so subtle environmental cues remain audible above music.
+ */
+export function computeAdaptiveTargetGain(
+  externalSignalDb: number,
+  adaptive: Pick<
+    AdaptiveSettings,
+    | 'enabled'
+    | 'manualOverride'
+    | 'sensitivity'
+    | 'minVolume'
+    | 'maxVolume'
+    | 'preserveEnvironmentalAudio'
+  >
+): number {
+  if (!adaptive.enabled || adaptive.manualOverride) {
+    return 1.0;
+  }
+
+  const floor = Math.max(0.05, Math.min(adaptive.minVolume, adaptive.maxVolume));
+  const ceiling = Math.min(1.0, Math.max(adaptive.minVolume, adaptive.maxVolume));
+
+  const onsetDb = adaptive.preserveEnvironmentalAudio ? -52 : -38;
+  const spanDb = adaptive.preserveEnvironmentalAudio ? 28 : 26;
+  const activityNorm = Math.max(0, Math.min(1, (externalSignalDb - onsetDb) / spanDb));
+  const curveScale = adaptive.preserveEnvironmentalAudio ? 1.15 : 1.0;
+  const duckAmount = Math.min(1, activityNorm * adaptive.sensitivity * curveScale);
+
+  return Math.max(floor, Math.min(ceiling, ceiling - duckAmount * (ceiling - floor)));
+}
+

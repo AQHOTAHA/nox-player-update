@@ -239,9 +239,11 @@ export function SpatialLabView({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
             <div className="space-y-1.5">
               <div className="flex justify-between text-xs">
-                <span className="text-zinc-300">Virtual Azimuth</span>
+                <span className="text-zinc-300">
+                  Virtual Azimuth {spatial.mode === 'motion_8d' ? '(8D Auto)' : ''}
+                </span>
                 <span className="font-mono" style={{ color: 'var(--nox-accent-secondary)' }}>
-                  {spatial.virtualAzimuthDeg}°
+                  {spatial.mode === 'motion_8d' ? 'Orbiting' : `${spatial.virtualAzimuthDeg}°`}
                 </span>
               </div>
               <input
@@ -250,9 +252,9 @@ export function SpatialLabView({
                 max={180}
                 step={5}
                 value={spatial.virtualAzimuthDeg}
-                disabled={spatial.mode === 'stereo_pure'}
+                disabled={spatial.mode === 'stereo_pure' || spatial.mode === 'motion_8d'}
                 onChange={(e) => onUpdateSpatial({ virtualAzimuthDeg: Number(e.target.value) })}
-                className="w-full nox-slider"
+                className="w-full nox-slider disabled:opacity-45"
               />
             </div>
 

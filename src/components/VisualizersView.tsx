@@ -51,9 +51,12 @@ export const VISUALIZER_MODES: {
   { id: 'liquid_wave', title: 'Fluid Waves', tag: 'Organic', desc: 'Multi-layer harmonic fluid interference waves' },
   { id: 'spectrum', title: 'Minimal Spectrum', tag: 'Clean', desc: 'Minimal smooth logarithmic frequency contour' },
   { id: 'cinematic', title: 'Cinematic Visualizer', tag: 'Wide', desc: 'Symmetrical widescreen mirror analyzer with beat aura' },
+  { id: 'frequency_tunnel', title: 'Frequency Tunnel', tag: '3D FFT', desc: 'Depth-projected acoustic spectrum rings rushing forward with bass' },
+  { id: 'landscape_3d', title: '3D Audio Landscape', tag: 'Terrain', desc: 'Perspective multi-ridge frequency terrain scrolling across live audio' },
 ];
 
 const COLOR_PRESETS: { id: VisualizerColorPreset; label: string; swatch: string }[] = [
+  { id: 'theme', label: 'Active Theme', swatch: 'var(--nox-accent-secondary)' },
   { id: 'crimson', label: 'Crimson Red', swatch: '#9E0B14' },
   { id: 'blood', label: 'Blood Red', swatch: '#DC2626' },
   { id: 'ice', label: 'Ice Blue', swatch: '#38BDF8' },
@@ -83,6 +86,20 @@ export function VisualizersView({
 }: VisualizersViewProps) {
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [reducedMotion, setReducedMotion] = useState(() =>
+    typeof window !== 'undefined'
+      ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      : false
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mql = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const onChange = () => setReducedMotion(mql.matches);
+    onChange();
+    mql.addEventListener?.('change', onChange);
+    return () => mql.removeEventListener?.('change', onChange);
+  }, []);
 
   useEffect(() => {
     const onFsChange = () => {
@@ -135,7 +152,7 @@ export function VisualizersView({
                 backgroundColor: 'rgba(var(--nox-accent-rgb), 0.14)',
               }}
             >
-              10 Engines · Real FFT
+              {VISUALIZER_MODES.length} Engines · Real FFT
             </span>
           </div>
           <p className="text-sm text-zinc-400 mt-1">
@@ -183,6 +200,22 @@ export function VisualizersView({
             }`}
           >
             Rim Aura: {performance.ambientArtworkLighting ? 'On' : 'Off'}
+          </button>
+
+          <button
+            onClick={() =>
+              onUpdatePerformance({
+                pauseVisualsWhenHidden: !performance.pauseVisualsWhenHidden,
+              })
+            }
+            className={`px-3.5 py-2 rounded-xl text-xs font-medium border transition-colors whitespace-nowrap shrink-0 ${
+              performance.pauseVisualsWhenHidden
+                ? 'nox-active-surface text-white'
+                : 'border-white/10 text-zinc-400 hover:text-white'
+            }`}
+            title="Pause canvas rendering when tab or window is hidden"
+          >
+            Hide-Tab Eco: {performance.pauseVisualsWhenHidden ? 'On' : 'Off'}
           </button>
 
           <button
@@ -247,6 +280,7 @@ export function VisualizersView({
                 }}
               />
               {isPlaying ? 'Live Audio Signal' : 'Paused · Idle Zero-CPU'} · {visualizer.quality.toUpperCase()}
+              {reducedMotion ? ' · Reduced Motion' : ''}
             </span>
 
             {isFullscreen && (
@@ -273,6 +307,7 @@ export function VisualizersView({
             quality={visualizer.quality}
             accentColor={currentTrack.accentColor}
             isPlaying={isPlaying}
+            pauseWhenHidden={performance.pauseVisualsWhenHidden}
             sensitivity={visualizer.sensitivity}
             intensity={visualizer.intensity}
             colorPreset={visualizer.colorPreset}
@@ -423,7 +458,16 @@ export function VisualizersView({
           <div className="flex flex-wrap gap-2">
             {COLOR_PRESETS.map((preset) => {
               const selected = visualizer.colorPreset === preset.id;
-              const dotColor = preset.id === 'custom' ? visualizer.customColor : preset.swatch;
+              const dotStyle =
+                preset.id === 'theme'
+                  ? {
+                      background:
+                        'linear-gradient(135deg, var(--nox-accent-primary), var(--nox-accent-secondary))',
+                    }
+                  : {
+                      backgroundColor:
+                        preset.id === 'custom' ? visualizer.customColor : preset.swatch,
+                    };
               return (
                 <button
                   key={preset.id}
@@ -436,7 +480,7 @@ export function VisualizersView({
                 >
                   <span
                     className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/20"
-                    style={{ backgroundColor: dotColor }}
+                    style={dotStyle}
                   />
                   <span>{preset.label}</span>
                 </button>
@@ -468,8 +512,8 @@ export function VisualizersView({
         </div>
       </div>
 
-      {/* 10 Visualization Styles Grid */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5 pt-1">
+      {/* 12 Visualization Styles Grid */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 pt-1">
         {VISUALIZER_MODES.map((item) => {
           const active = item.id === visualizer.mode;
           return (

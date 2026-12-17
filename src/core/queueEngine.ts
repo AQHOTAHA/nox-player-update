@@ -92,3 +92,48 @@ export function reorderIds(ids: string[], fromIndex: number, toIndex: number): s
   next.splice(toIndex, 0, moved);
   return next;
 }
+
+/**
+ * Inserts or moves trackId right after currentTrackId in the active playback queue.
+ */
+export function enqueueTrackNext(
+  allTracks: Track[],
+  activeQueueIds: string[] | null,
+  currentTrackId: string,
+  trackId: string
+): string[] {
+  const baseIds = resolveQueueTracks(allTracks, activeQueueIds).map((t) => t.id);
+  const filtered = baseIds.filter((id) => id !== trackId);
+  const currentIdx = filtered.indexOf(currentTrackId);
+  if (currentIdx === -1) {
+    return [trackId, ...filtered];
+  }
+  const next = [...filtered];
+  next.splice(currentIdx + 1, 0, trackId);
+  return next;
+}
+
+/**
+ * Appends or moves trackId to the end of the active playback queue.
+ */
+export function enqueueTrackLast(
+  allTracks: Track[],
+  activeQueueIds: string[] | null,
+  trackId: string
+): string[] {
+  const baseIds = resolveQueueTracks(allTracks, activeQueueIds).map((t) => t.id);
+  return [...baseIds.filter((id) => id !== trackId), trackId];
+}
+
+/**
+ * Removes trackId from a custom queue; returns null when no scoped queue remains.
+ */
+export function removeTrackFromQueue(
+  activeQueueIds: string[] | null,
+  trackId: string
+): string[] | null {
+  if (!activeQueueIds) return null;
+  const next = activeQueueIds.filter((id) => id !== trackId);
+  return next.length > 0 ? next : null;
+}
+
