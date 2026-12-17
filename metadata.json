@@ -1,0 +1,6 @@
+{
+  "name": "NOX — Intelligent Audio Environment",
+  "description": "Sound Beyond Boundaries. Liquid Glass intelligent audio environment with real-time 20-band EQ, HRTF spatial binaural lab, adaptive volume intelligence, local audio library, and floating control overlay.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
